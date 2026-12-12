@@ -1,0 +1,1147 @@
+"""
+Winter Clip Bot / WerthyCap
+Aiogram 3, SQLite, Telegram Stars, Render webhook.
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import logging
+import random
+import os
+import re
+import shutil
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlparse
+
+from aiohttp import web
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    BotCommand, CallbackQuery, FSInputFile, InlineKeyboardButton,
+    InlineKeyboardMarkup, LabeledPrice, Message, PreCheckoutQuery, Update,
+)
+
+import clipper
+import database
+from clipper import DownloadError, fmt_time, safe_name
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+log = logging.getLogger("werthycap")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip().rstrip("/")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+TG_PROXY = os.getenv("TG_PROXY", "").strip() or None
+COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip() or None
+COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip() or None
+COOKIES_FILE = os.getenv("COOKIES_FILE", "data/cookies.txt")
+def parse_proxy_list(raw: str) -> list[str]:
+    """Accept full proxy URLs or Webshare IP:PORT rows with shared credentials."""
+    username = os.getenv("PROXY_USERNAME", "").strip()
+    password = os.getenv("PROXY_PASSWORD", "").strip()
+    entries = re.split(r"[\s,;]+", raw or "")
+    result = []
+    for entry in entries:
+        value = entry.strip()
+        if not value:
+            continue
+        if "://" not in value:
+            parts = value.split(":")
+            if len(parts) == 4:
+                host, port, user, secret = parts
+                value = f"http://{user}:{secret}@{host}:{port}"
+            elif len(parts) == 2 and username and password:
+                host, port = parts
+                value = f"http://{username}:{password}@{host}:{port}"
+            else:
+                log.warning("Пропускаю прокси: укажи PROXY_USERNAME и PROXY_PASSWORD для формата IP:PORT")
+                continue
+        result.append(value)
+    return list(dict.fromkeys(result))
+
+PROXIES = parse_proxy_list(os.getenv("PROXY", ""))
+TRY_DIRECT = os.getenv("TRY_DIRECT", "0") == "1"
+CLIPS_COUNT = max(1, min(10, int(os.getenv("CLIPS_COUNT", "5"))))
+CLIP_SECONDS = max(5, int(os.getenv("CLIP_SECONDS", "45")))
+MAX_VIDEO_MINUTES = max(1, int(os.getenv("MAX_VIDEO_MINUTES", "180")))
+MAX_PARALLEL_JOBS = max(1, int(os.getenv("MAX_PARALLEL_JOBS", "1")))
+MAX_FILE_MB = 48.0
+PRICE_STARS = 100
+PAYLOAD_UNLIMITED = "werthy_unlimited_100"
+DEFAULT_FORMAT = os.getenv("CLIP_FORMAT", "blur")
+if DEFAULT_FORMAT not in ("blur", "crop"):
+    DEFAULT_FORMAT = "blur"
+
+OWNER_ID = 6038097684
+ALLOWED_USERS = {int(x) for x in re.findall(r"\d+", os.getenv("ALLOWED_USERS", ""))}
+BASE = Path(__file__).resolve().parent
+DATA = BASE / "data"
+WORK = BASE / "work"
+DATA.mkdir(parents=True, exist_ok=True)
+WORK.mkdir(parents=True, exist_ok=True)
+SETTINGS_FILE = DATA / "settings.json"
+STICKERS_FILE = DATA / "stickers.json"
+
+try:
+    STICKERS = json.loads(STICKERS_FILE.read_text(encoding="utf-8"))
+    if not isinstance(STICKERS, list):
+        STICKERS = []
+except (OSError, ValueError):
+    STICKERS = []
+
+router = Router()
+job_semaphore = asyncio.Semaphore(MAX_PARALLEL_JOBS)
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id == OWNER_ID
+
+
+def allowed(user_id: int) -> bool:
+    return is_admin(user_id) or not ALLOWED_USERS or user_id in ALLOWED_USERS
+
+
+SUBSCRIPTION_CHAT = "@WerthyCapVideos"
+SUBSCRIPTION_URL = "https://t.me/WerthyCapVideos"
+VIDEO_TTL_SECONDS = 10 * 60
+PENDING_LINKS: dict[int, str] = {}
+
+
+def subscription_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на группу", url=SUBSCRIPTION_URL)],
+        [InlineKeyboardButton(text="▶️ Продолжить", callback_data="subscription_continue")],
+    ])
+
+
+async def delete_video_later(bot: Bot, chat_id: int, message_id: int) -> None:
+    await asyncio.sleep(VIDEO_TTL_SECONDS)
+    try:
+        await bot.delete_message(chat_id, message_id)
+        log.info("Удалено видео-сообщение chat_id=%s message_id=%s по таймеру", chat_id, message_id)
+    except Exception as exc:
+        log.warning("Не удалось удалить видео-сообщение %s: %s", message_id, exc)
+
+
+def extract_url(text: str) -> str | None:
+    match = re.search(r"https?://[^\s<>]+", text or "", re.IGNORECASE)
+    if not match:
+        return None
+    return match.group(0).rstrip(".,!?)»]}")
+
+
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def user_settings(user_id: int) -> dict:
+    data = load_settings()
+    value = data.get(str(user_id), {})
+    if not isinstance(value, dict):
+        value = {}
+    return {
+        "format": value.get("format", DEFAULT_FORMAT) if value.get("format") in ("blur", "crop") else DEFAULT_FORMAT,
+        "length": int(value.get("length", CLIP_SECONDS)) if str(value.get("length", CLIP_SECONDS)).isdigit() else CLIP_SECONDS,
+        "ad_video_file_id": value.get("ad_video_file_id"),
+    }
+
+
+def set_user_setting(user_id: int, key: str, value) -> None:
+    data = load_settings()
+    current = data.setdefault(str(user_id), {})
+    current[key] = value
+    save_settings(data)
+
+
+async def send_winter_sticker(bot: Bot, chat_id: int, mood: str = "happy") -> None:
+    """Send a random sticker collected from users; use a festive fallback if empty."""
+    if STICKERS:
+        try:
+            await bot.send_sticker(chat_id, random.choice(STICKERS))
+            return
+        except Exception:
+            log.exception("Не удалось отправить зимний стикер")
+    fallback = {"happy": "☃️", "sad": "🥶", "work": "❄️"}.get(mood, "❄️")
+    await bot.send_message(chat_id, fallback)
+
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎬 Сделать клипы", callback_data="guide"),
+         InlineKeyboardButton(text="🎁 Мои бонусы", callback_data="gifts")],
+        [InlineKeyboardButton(text="💎 Баланс", callback_data="balance"),
+         InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
+        [InlineKeyboardButton(text="🦌 Позвать друга", callback_data="ref"),
+         InlineKeyboardButton(text="⭐ Безлимит", callback_data="buy")],
+        [InlineKeyboardButton(text="🎡 Колесо фортуны", callback_data="fortune"),
+         InlineKeyboardButton(text="ℹ️ О боте", callback_data="about")],
+        [InlineKeyboardButton(text="💎 Возможности Premium", callback_data="premium")],
+        [InlineKeyboardButton(text="📢 Наш канал с видео", url="https://t.me/WerthyCapVideos")],
+    ])
+
+
+def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    s = user_settings(user_id)
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("Размытый фон ✓" if s["format"] == "blur" else "Размытый фон"),
+                              callback_data="format:blur"),
+         InlineKeyboardButton(text=("Обрезка ✓" if s["format"] == "crop" else "Обрезка"),
+                              callback_data="format:crop")],
+        [InlineKeyboardButton(text=f"15 сек{' ✓' if s['length'] == 15 else ''}", callback_data="length:15"),
+         InlineKeyboardButton(text=f"30 сек{' ✓' if s['length'] == 30 else ''}", callback_data="length:30"),
+         InlineKeyboardButton(text=f"45 сек{' ✓' if s['length'] == 45 else ''}", callback_data="length:45"),
+         InlineKeyboardButton(text=f"60 сек{' ✓' if s['length'] == 60 else ''}", callback_data="length:60")],
+        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
+    ])
+
+
+async def balance_text(user_id: int) -> str:
+    u = await database.get_user(user_id)
+    if u["unlimited"]:
+        return "Тариф: вечный безлимит.\nЗапросы не ограничены."
+    daily = "доступен" if u["daily_available"] else "использован"
+    return (
+        f"❄️ Ежедневный бесплатный запрос: {daily}\n"
+        f"🎁 Бонусные запросы: {u['bonus_requests']}\n"
+        "🎄 Безлимит навсегда: 100 ⭐"
+    )
+
+
+async def send_invoice(bot: Bot, chat_id: int, user_id: int) -> None:
+    await database.register_user(user_id)
+    await bot.send_invoice(
+        chat_id=chat_id,
+        title="WorthyCap — вечный безлимит",
+        description="Разовая покупка. Неограниченное количество нарезок навсегда.",
+        payload=PAYLOAD_UNLIMITED,
+        provider_token="",
+        currency="XTR",
+        prices=[LabeledPrice(label="Вечный безлимит", amount=PRICE_STARS)],
+    )
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, bot: Bot):
+    user_id = message.from_user.id
+    if not allowed(user_id):
+        await message.answer("Этот бот сейчас закрыт для твоего аккаунта.")
+        return
+    args = (message.text or "").split(maxsplit=1)
+    referrer_id = None
+    if len(args) > 1:
+        m = re.fullmatch(r"ref_(\d+)", args[1].strip())
+        if m:
+            referrer_id = int(m.group(1))
+    is_new, referral_awarded = await database.register_user(user_id, referrer_id)
+    if is_admin(user_id):
+        await database.set_unlimited(user_id, True)
+    if referral_awarded:
+        try:
+            await bot.send_message(referrer_id, "Твой друг присоединился! Начислен 1 бонусный запрос.")
+        except Exception:
+            log.exception("Не удалось отправить уведомление пригласившему")
+    await send_winter_sticker(bot, message.chat.id, "happy")
+    await message.answer(
+        "❄️ <b>WERTHYCAP · ЗИМНЯЯ ВИДЕОМАСТЕРСКАЯ</b>\n\n"
+        "Привет! Я превращаю длинные видео в яркие клипы для TikTok, Shorts и Reels.\n\n"
+        "🎬 <b>Отправь ссылку на видео с Rutube или VK Видео</b> — дальше всё сделаю сам.\n\n"
+        "🎁 1 бесплатная нарезка каждый день\n"
+        "🌀 Бесплатная залипалка в нижней половине клипа\n"
+        "🦌 +1 запрос за нового приглашённого друга\n"
+        "⚙️ Настройки длины и оформления\n"
+        "⭐ Вечный безлимит — 100 Telegram Stars\n"
+        "💎 Premium: рекламное видео целиком вставляется в клипы\n"
+        "🎡 Колесо фортуны: шанс получить бонусную нарезку\n\n"
+        "<i>Выбирай раздел меню или сразу отправляй видео!</i>",
+        reply_markup=main_keyboard(),
+    )
+
+
+@router.message(Command("admin"))
+async def cmd_admin(message: Message):
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    total = await database.user_count()
+    await message.answer(
+        "🎄 <b>АДМИН-ПАНЕЛЬ WERTHYCAP</b>\n\n"
+        "👑 Твой аккаунт: вечный безлимит\n"
+        f"👥 Пользователей: {total}\n\n"
+        "<b>Команды:</b>\n"
+        "/dop 123456789 — выдать безлимит по Telegram ID\n"
+        "Или ответь командой /dop на сообщение пользователя.\n"
+        "/users — количество пользователей\n"
+        "/stats — статистика бота"
+    )
+
+
+@router.message(Command("dop"))
+async def cmd_dop(message: Message):
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    parts = (message.text or "").split()
+    target_id = None
+    if message.reply_to_message and message.reply_to_message.from_user:
+        target_id = message.reply_to_message.from_user.id
+    elif len(parts) >= 2 and parts[1].isdigit():
+        target_id = int(parts[1])
+    if not target_id:
+        await message.answer("Использование: /dop 123456789 или ответь /dop на сообщение пользователя.")
+        return
+    if target_id == OWNER_ID:
+        await message.answer("У тебя уже есть вечный безлимит.")
+        return
+    await database.set_unlimited(target_id, True)
+    await message.answer(f"🎁 Пользователю <code>{target_id}</code> выдан вечный безлимит.")
+
+
+@router.message(Command("users"))
+async def cmd_users(message: Message):
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    await message.answer(f"👥 Всего пользователей: <b>{await database.user_count()}</b>")
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not message.from_user or not is_admin(message.from_user.id):
+        return
+    total = await database.user_count()
+    owner = await database.get_user(OWNER_ID)
+    await message.answer(
+        "📊 <b>Статистика WerthyCap</b>\n\n"
+        f"👥 Пользователей: {total}\n"
+        f"👑 Твой безлимит: {'активен' if owner['unlimited'] else 'не активен'}"
+    )
+
+
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    await message.answer(
+        "🎬 <b>КАК ПОЛЬЗОВАТЬСЯ WERTHYCAP</b>\n\n"
+        "① Отправь общедоступную ссылку с YouTube, Rutube или VK Видео.\n"
+        "② Дождись обработки — я покажу этапы и прогресс.\n"
+        "③ Получи готовые вертикальные клипы и публикуй их!\n\n"
+        "🎁 <b>Бесплатные возможности</b>\n"
+        "• 1 бесплатная нарезка каждый день\n"
+        "• Залипалка в нижней половине каждого клипа\n"
+        "• +1 бонус за каждого нового приглашённого друга\n"
+        "• Настройка длины и оформления клипов\n"
+        "• Поддержка Rutube и VK Видео; YouTube временно недоступен\n\n"
+        "Выбирай нужный раздел в меню ниже.",
+        reply_markup=main_keyboard(),
+    )
+
+
+@router.message(Command("balance"))
+async def cmd_balance(message: Message):
+    if not allowed(message.from_user.id):
+        return
+    await message.answer(await balance_text(message.from_user.id), reply_markup=main_keyboard())
+
+
+@router.message(Command("buy"))
+async def cmd_buy(message: Message, bot: Bot):
+    if not allowed(message.from_user.id):
+        return
+    await send_invoice(bot, message.chat.id, message.from_user.id)
+
+
+@router.message(Command("ref"))
+async def cmd_ref(message: Message, bot: Bot):
+    if not allowed(message.from_user.id):
+        return
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{message.from_user.id}"
+    await message.answer(
+        "Твоя пригласительная ссылка:\n"
+        f"{html.escape(link)}\n\n"
+        "Когда новый пользователь впервые запустит бота по этой ссылке, тебе начислится 1 запрос.",
+        reply_markup=main_keyboard(),
+    )
+
+
+@router.message(Command("settings"))
+async def cmd_settings(message: Message):
+    if not allowed(message.from_user.id):
+        return
+    await message.answer("❄️☃️ <b>Зимние настройки клипов</b> ☃️❄️", reply_markup=settings_keyboard(message.from_user.id))
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery):
+    if (query.invoice_payload != PAYLOAD_UNLIMITED or
+            query.currency != "XTR" or query.total_amount != PRICE_STARS):
+        await query.answer(ok=False, error_message="Платёж не прошёл проверку. Напиши в поддержку.")
+        return
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(message: Message):
+    payment = message.successful_payment
+    if not payment:
+        return
+    if payment.invoice_payload != PAYLOAD_UNLIMITED or payment.currency != "XTR" or payment.total_amount != PRICE_STARS:
+        log.error("Получен платёж с неожиданными параметрами от user_id=%s", message.from_user.id)
+        await message.answer("Платёж получен, но его параметры требуют проверки. Напиши в поддержку.")
+        return
+    ok = await database.activate_unlimited(
+        user_id=message.from_user.id,
+        charge_id=payment.telegram_payment_charge_id,
+        amount=payment.total_amount,
+        currency=payment.currency,
+        payload=payment.invoice_payload,
+    )
+    if ok:
+        await message.answer("Оплата прошла! Вечный безлимит активирован.", reply_markup=main_keyboard())
+    else:
+        await message.answer("Этот платёж уже был обработан. Безлимит остаётся активным.", reply_markup=main_keyboard())
+
+
+@router.callback_query(F.data == "guide")
+async def cb_guide(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    await query.message.answer(
+        "🎬 <b>БЫСТРЫЙ СТАРТ</b>\n\n"
+        "Пришли общедоступную ссылку с Rutube или VK Видео — я нарежу его на короткие вертикальные ролики.\n\n"
+        "❄️ Пока идёт обработка, смотри на живой индикатор: он показывает текущий этап.\n"
+        "⚙️ Длину и оформление можно поменять в настройках.",
+        reply_markup=main_keyboard(),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data == "gifts")
+async def cb_gifts(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    user = await database.get_user(query.from_user.id)
+    if user["unlimited"]:
+        status = "👑 У тебя активен вечный безлимит!"
+    else:
+        status = (
+            f"🎁 Бесплатный запрос сегодня: {'ещё доступен' if user['daily_available'] else 'уже использован'}\n"
+            f"✨ Бонусных запросов: {user['bonus_requests']}"
+        )
+    await query.message.answer(
+        "🎁 <b>ТВОИ БЕСПЛАТНЫЕ ПЛЮШКИ</b>\n\n"
+        f"{status}\n\n"
+        "🦌 Пригласи друга — получишь +1 запрос, когда он впервые запустит бота по твоей ссылке.\n"
+        "Никаких заданий и скрытых условий.",
+        reply_markup=main_keyboard(),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data == "premium")
+async def cb_premium(query: CallbackQuery):
+    user = await database.get_user(query.from_user.id)
+    if user["unlimited"] or is_admin(query.from_user.id):
+        await query.message.answer("💎 <b>ТВОЙ PREMIUM</b>\n\nОтправь своё рекламное видео. Оно будет вставляться только в твои клипы. Другие пользователи его не увидят. Отправь новый ролик, чтобы заменить рекламу.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")]]))
+    else:
+        await query.message.answer("💎 <b>PREMIUM</b>\n\n• Вечный безлимит на клипы\n• До 10 клипов за одну обработку\n• Личная реклама целиком в середине только твоих клипов\n• Другие пользователи не увидят твою рекламу\n• Замена рекламного ролика в любой момент\n• Длина клипа до 60 секунд\n• Выбор оформления: размытый фон или кадрирование\n\nОдна покупка — без ежемесячной оплаты.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐ Купить за 100 звёзд", callback_data="buy")],[InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")]]))
+    await query.answer()
+
+
+def fortune_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎡 Крутить ещё раз", callback_data="fortune")],
+        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
+    ])
+
+
+@router.callback_query(F.data == "fortune")
+async def cb_fortune(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    symbols = ["🍀", "❄️", "⭐", "🎁", "💎", "7️⃣", "🔥", "🪙"]
+    won = random.randrange(216) == 0
+    result = ["7️⃣", "7️⃣", "7️⃣"] if won else [random.choice(symbols) for _ in range(3)]
+    if not won and result[0] == result[1] == result[2]:
+        result[2] = symbols[(symbols.index(result[2]) + 1) % len(symbols)]
+    spin_message = await query.message.answer(
+        "🎡 <b>КОЛЕСО ФОРТУНЫ WERTHYCAP</b>\n\n"
+        "✨ <b>Запускаю барабан удачи…</b>\n"
+        "🎰　❄️　🍀　⭐\n\n"
+        "Лови момент — сейчас остановится!"
+    )
+    await query.answer("Колесо крутится!")
+    for frame in range(12):
+        reel = [random.choice(symbols) for _ in range(3)]
+        if frame >= 9:
+            reel[2] = result[2]
+        if frame >= 10:
+            reel[1] = result[1]
+        if frame >= 11:
+            reel[0] = result[0]
+        try:
+            await spin_message.edit_text(
+                "🎡 <b>КОЛЕСО ФОРТУНЫ WERTHYCAP</b>\n\n"
+                f"🎰　{'　'.join(reel)}\n\n"
+                f"{'✨ Крутится…' if frame < 11 else '🔔 Барабан остановился!'}"
+            )
+        except Exception:
+            pass
+        await asyncio.sleep(0.35)
+    if won:
+        await database.add_bonus_requests(query.from_user.id, 1)
+        final_text = (
+            "🎡 <b>КОЛЕСО ФОРТУНЫ WERTHYCAP</b>\n\n"
+            "🎰　7️⃣　7️⃣　7️⃣\n\n"
+            "🎉 <b>ДЖЕКПОТ!</b> Тебе начислена 1 бонусная нарезка!"
+        )
+    else:
+        final_text = (
+            "🎡 <b>КОЛЕСО ФОРТУНЫ WERTHYCAP</b>\n\n"
+            f"🎰　{'　'.join(result)}\n\n"
+            "Почти повезло! Три одинаковых символа дают бонусную нарезку.\n"
+            "🍀 Попробуй ещё раз!"
+        )
+    await spin_message.edit_text(final_text, reply_markup=fortune_keyboard())
+
+
+@router.callback_query(F.data == "surprise")
+async def cb_surprise(query: CallbackQuery, bot: Bot):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    await query.answer("Лови зимний сюрприз!")
+    await send_winter_sticker(bot, query.message.chat.id, "happy")
+
+
+@router.callback_query(F.data == "about")
+async def cb_about(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    await query.message.answer(
+        "❄️ <b>WERTHYCAP — ТВОЯ ЗИМНЯЯ ВИДЕОМАСТЕРСКАЯ</b>\n\n"
+        "🎥 Превращаю длинные видео в короткие клипы для TikTok, Shorts и Reels.\n"
+        "✨ Показываю процесс обработки в реальном времени.\n"
+        "🎁 Каждый день — бесплатная возможность попробовать.\n\n"
+        "<i>Отправь ссылку на видео, чтобы начать!</i>",
+        reply_markup=main_keyboard(),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data == "balance")
+async def cb_balance(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    await query.message.answer(await balance_text(query.from_user.id), reply_markup=main_keyboard())
+    await query.answer()
+
+
+@router.callback_query(F.data == "buy")
+async def cb_buy(query: CallbackQuery, bot: Bot):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    await send_invoice(bot, query.message.chat.id, query.from_user.id)
+    await query.answer()
+
+
+@router.callback_query(F.data == "ref")
+async def cb_ref(query: CallbackQuery, bot: Bot):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start=ref_{query.from_user.id}"
+    await query.message.answer(f"Твоя пригласительная ссылка:\n{html.escape(link)}")
+    await query.answer()
+
+
+@router.callback_query(F.data == "settings")
+async def cb_settings(query: CallbackQuery):
+    await query.message.answer("Настройки клипов:", reply_markup=settings_keyboard(query.from_user.id))
+    await query.answer()
+
+
+@router.callback_query(F.data.startswith("format:"))
+async def cb_format(query: CallbackQuery):
+    value = query.data.split(":", 1)[1]
+    if value in ("blur", "crop"):
+        set_user_setting(query.from_user.id, "format", value)
+    await query.message.edit_reply_markup(reply_markup=settings_keyboard(query.from_user.id))
+    await query.answer("Сохранено")
+
+
+@router.callback_query(F.data.startswith("length:"))
+async def cb_length(query: CallbackQuery):
+    try:
+        value = int(query.data.split(":", 1)[1])
+    except ValueError:
+        await query.answer()
+        return
+    if value in (15, 30, 45, 60):
+        set_user_setting(query.from_user.id, "length", value)
+    await query.message.edit_reply_markup(reply_markup=settings_keyboard(query.from_user.id))
+    await query.answer("Сохранено")
+
+
+@router.callback_query(F.data == "subscription_continue")
+async def cb_subscription_continue(query: CallbackQuery, bot: Bot):
+    url = PENDING_LINKS.pop(query.from_user.id, None)
+    await query.answer("Продолжаю без проверки подписки.")
+    if not url:
+        await query.message.answer("Отправь ссылку на видео ещё раз, чтобы начать обработку.")
+        return
+    await query.message.answer("🎬 Принял! Начинаю обработку видео.")
+    await process_video(query.message, url, bot)
+
+
+@router.callback_query(F.data == "home")
+async def cb_home(query: CallbackQuery):
+    await query.message.answer("🏠 <b>ГЛАВНОЕ МЕНЮ</b>\n\nВыбери, что хочешь сделать:", reply_markup=main_keyboard())
+    await query.answer()
+
+
+class WinterProgress:
+    """Динамичный экран ожидания с мини-играми и живым прогрессом."""
+
+    TIPS = {
+        "connect": [
+            "🔌 Подключаюсь к источнику видео…",
+            "🌐 Проверяю, как лучше забрать видео…",
+            "🧭 Ищу короткую дорогу к ролику…",
+        ],
+        "prepare": [
+            "🔎 Разглядываю ролик и его характеристики…",
+            "🎞️ Выбираю подходящий формат загрузки…",
+            "🧰 Проверяю инструменты видеомонтажа…",
+        ],
+        "download": [
+            "⬇️ Забираю исходник — скоро начнётся магия!",
+            "🛷 Видео уже едет на зимнюю монтажную фабрику…",
+            "🧊 Ловлю каждый кадр, ничего не теряем…",
+            "📦 Упаковываю исходное видео в цифровую посылку…",
+            "🎧 Проверяю дорожку и готовлю материал к монтажу…",
+        ],
+        "analyze": [
+            "🕵️ Ищу моменты, которые могут залететь в рекомендации…",
+            "🔊 Слушаю аудио и выискиваю самые яркие фрагменты…",
+            "✨ Отбираю моменты, достойные отдельного клипа…",
+            "🎯 Настраиваю таймкоды для будущих роликов…",
+        ],
+        "render": [
+            "🎬 Собираю вертикальный ролик…",
+            "🎨 Навожу красоту и подгоняю кадр под Shorts…",
+            "✂️ Оттачиваю монтаж — ещё немного!",
+            "🚀 Готовлю клип к отправке…",
+        ],
+        "upload": [
+            "📦 Отправляю готовый клип в Telegram…",
+            "🦌 Курьер уже несёт твой ролик!",
+            "🎁 Почти доставлено — проверяю отправку…",
+        ],
+    }
+
+    FUN_CARDS = [
+        "🔮 <b>ФОРТУНА:</b> сегодня тебе выпадет клип с неожиданным моментом. Запомни это предсказание!",
+        "🎡 <b>КОЛЕСО УДАЧИ:</b> мысленно выбери число от 1 до 5. Столько ярких моментов я ищу в этом видео!",
+        "✨ <b>ПРЕДСКАЗАНИЕ:</b> один из фрагментов может стать самым просматриваемым. Скоро узнаешь какой!",
+        "🍀 <b>ТВОЙ ЗНАК УДАЧИ:</b> удача любит сильное начало — я проверяю каждый момент на цепляющий старт.",
+        "🃏 <b>КАРТА ДНЯ:</b> «Вирусный момент». Она обещает динамичный фрагмент и хороший повод нажать «Опубликовать».",
+        "🌙 <b>ВОПРОС ФОРТУНЫ:</b> какой клип залетит первым — №1, №2 или №3? Сделай ставку про себя!",
+        "💎 <b>СЕКРЕТ ФОРТУНЫ:</b> короткие ролики часто выигрывают за счёт одного яркого момента. Именно его я ищу.",
+        "🎯 <b>ПРОГНОЗ:</b> монтаж почти готов. Пусть следующий кадр принесёт тебе удачу!",
+    ]
+
+    STAGE_ORDER = ("connect", "prepare", "download", "analyze", "render")
+
+    def __init__(self, message: Message):
+        self.message = message
+        self.loop = asyncio.get_running_loop()
+        self.stage = "download"
+        self.percent = 0.0
+        self.detail = "Подключаюсь к источнику видео…"
+        self.tip_index = 0
+        self.last_text = ""
+        self.last_edit = 0.0
+        self.task = None
+
+    @staticmethod
+    def bar(value: float) -> str:
+        value = max(0.0, min(1.0, value))
+        filled = int(value * 10)
+        return "🟩" * filled + "⬜" * (10 - filled) + f"  <b>{int(value * 100)}%</b>"
+
+    def animated_bar(self) -> str:
+        cells = ["▫️"] * 10
+        pos = self.tip_index % 10
+        cells[pos] = "🟦"
+        if pos > 0:
+            cells[pos - 1] = "🔹"
+        return "".join(cells)
+
+    def render(self) -> str:
+        tips = self.TIPS.get(self.stage, self.TIPS["download"])
+        tip = tips[self.tip_index % len(tips)]
+        stage_names = {
+            "connect": "ЭТАП 1/5 · ПОДКЛЮЧЕНИЕ",
+            "prepare": "ЭТАП 2/5 · ПОДГОТОВКА",
+            "download": "ЭТАП 3/5 · ЗАГРУЗКА ВИДЕО",
+            "analyze": "ЭТАП 4/5 · ПОИСК ЛУЧШИХ МОМЕНТОВ",
+            "render": "ЭТАП 5/5 · МОНТАЖ КЛИПОВ",
+            "upload": "ФИНАЛ · ДОСТАВКА В TELEGRAM",
+        }
+        active_index = self.STAGE_ORDER.index(self.stage) if self.stage in self.STAGE_ORDER else 4
+        stage_track = "  ".join(
+            ("🟢" if i < active_index else "🔵" if i == active_index else "⚪")
+            for i in range(len(self.STAGE_ORDER))
+        )
+
+        # Когда источник не сообщает проценты, показываем бегущую анимацию,
+        # а не выдумываем числовой прогресс.
+        if self.stage in ("download", "analyze", "render") and self.percent > 0:
+            progress = self.bar(self.percent)
+        else:
+            progress = self.animated_bar()
+
+        card = self.FUN_CARDS[(self.tip_index // 3) % len(self.FUN_CARDS)]
+        spinner = ("🎬", "🍿", "✨", "🎞️", "🚀", "🎥", "🌟", "✂️")[self.tip_index % 8]
+        return (
+            "❄️ <b>WERTHYCAP · LIVE STUDIO</b> ❄️\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"{stage_track}\n\n"
+            f"{spinner} <b>{stage_names.get(self.stage, 'ОБРАБОТКА')}</b>\n"
+            f"{tip}\n\n"
+            f"{progress}\n"
+            f"<i>{html.escape(self.detail)}</i>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"🎮 <b>ПОКА ТЫ ЖДЁШЬ</b>\n{card}\n\n"
+            "☕ Можешь не закрывать чат — я сам пришлю клипы сюда!\n"
+            '<a href="https://t.me/WerthyCapVideos">📢 Смотреть готовые видео в WerthyCapVideos</a>'
+        )
+
+    def set(self, stage: str, detail: str = "", percent: float | None = None):
+        self.stage = stage
+        self.detail = detail
+        if percent is not None:
+            self.percent = max(0.0, min(1.0, percent))
+
+    def download_callback(self, value: float, stage: str):
+        # yt-dlp вызывает callback из рабочего потока.
+        self.loop.call_soon_threadsafe(self._set_from_thread, value, stage)
+
+    def _set_from_thread(self, value: float, stage: str):
+        self.stage = stage
+        self.percent = max(0.0, min(1.0, value))
+        self.detail = {
+            "connect": "Подключаюсь к сайту.",
+            "prepare": "Получаю данные о видео и доступных форматах.",
+            "download": "Скачиваю исходный видеофайл.",
+            "analyze": "Анализирую аудио и выбираю лучшие моменты.",
+        }.get(stage, "Обрабатываю видео.")
+
+    async def start(self):
+        self.task = asyncio.create_task(self._animate())
+
+    async def _animate(self):
+        while True:
+            text = self.render()
+            now = asyncio.get_running_loop().time()
+            if text != self.last_text and now - self.last_edit >= 2.0:
+                try:
+                    await self.message.edit_text(text)
+                    self.last_text = text
+                    self.last_edit = now
+                except Exception as exc:
+                    if "message is not modified" not in str(exc).lower():
+                        log.debug("Не удалось обновить прогресс: %s", exc)
+            self.tip_index += 1
+            await asyncio.sleep(2.4)
+
+    async def stop(self, final_text: str):
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except asyncio.CancelledError:
+                pass
+            self.task = None
+        try:
+            await self.message.edit_text(final_text)
+        except Exception:
+            log.exception("Не удалось отправить финальный статус")
+
+async def process_video(message: Message, url: str, bot: Bot):
+    user_id = message.from_user.id
+    credit = await database.consume_request(user_id)
+    if not credit:
+        await message.answer(
+            "🥶 Бесплатный запрос на сегодня уже использован.\n"
+            "🦌 Пригласи друга через /ref или купи вечный безлимит через /buy.",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    status = await message.answer(
+        "❄️☃️ <b>WERTHYCAP · WINTER STUDIO</b> ☃️❄️\n\n"
+        "🛷 Проверяю видео и готовлю лучшие моменты…\n\n"
+        "▫️▫️▫️▫️▫️▫️▫️▫️▫️▫️\n"
+        "<i>Зимняя монтажная фабрика запускается!</i>\n"
+        '<a href="https://t.me/WerthyCapVideos">📢 Наш канал с готовыми видео</a>'
+    )
+    progress = WinterProgress(status)
+    await progress.start()
+
+    job_dir = WORK / f"{user_id}_{uuid.uuid4().hex[:10]}"
+    job_dir.mkdir(parents=True, exist_ok=True)
+    settings = user_settings(user_id)
+    proxies = list(PROXIES)
+    if not proxies:
+        proxies = [None]
+    elif TRY_DIRECT and None not in proxies:
+        proxies.append(None)
+
+    cookies_path = Path(COOKIES_FILE)
+    if not cookies_path.is_absolute():
+        cookies_path = BASE / cookies_path
+    cookies = str(cookies_path) if cookies_path.is_file() else None
+    stage_started = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    try:
+        async with job_semaphore:
+            full_source: Path | None = None
+            progress.set("connect", "Получаю данные о видео без загрузки полного файла.", 0.0)
+            try:
+                info = await clipper.get_video_info(
+                    url, proxies=proxies, cookies=cookies,
+                    max_duration=MAX_VIDEO_MINUTES * 60,
+                    progress=progress.download_callback,
+                )
+                duration = float(info.get("duration") or 0)
+                if duration <= 0:
+                    raise RuntimeError("Источник не сообщил длительность видео.")
+            except DownloadError as metadata_error:
+                # Некоторые сайты/экстракторы не отдают метаданные отдельно. Сохраняем совместимость.
+                log.warning("Metadata-only режим недоступен; использую полный резервный источник: %s",
+                            str(metadata_error)[:300])
+                progress.set("download", "Источник не поддержал быстрый режим. Использую совместимое скачивание.", 0.0)
+                info, full_source = await clipper.download_video(
+                    url, job_dir, proxies=proxies, cookies=cookies,
+                    max_duration=MAX_VIDEO_MINUTES * 60,
+                    cobalt_url=COBALT_API_URL, cobalt_key=COBALT_API_KEY,
+                    progress=progress.download_callback,
+                )
+                duration = float(info.get("duration") or 0) or await clipper.probe_duration(full_source)
+                if duration <= 0:
+                    raise RuntimeError("Не удалось определить длительность скачанного видео.")
+            timings["metadata"] = time.perf_counter() - stage_started
+
+            user = await database.get_user(user_id)
+            premium_active = bool(user["unlimited"] or is_admin(user_id))
+            requested_clips = 10 if premium_active else CLIPS_COUNT
+            clip_length = settings["length"]
+
+            # First pass: use the platform's replay heatmap without downloading media.
+            moments = clipper.moments_from_heatmap(
+                info.get("heatmap") or [], duration, clip_length, requested_clips, []
+            )
+            analysis_audio = full_source
+            if len(moments) < requested_clips:
+                if analysis_audio is None:
+                    progress.set("download", "Загружаю только аудиодорожку для поиска моментов.", 0.0)
+                    stage_started = time.perf_counter()
+                    analysis_audio = await clipper.download_audio_for_analysis(
+                        url, job_dir, proxies=proxies, cookies=cookies,
+                        progress=progress.download_callback,
+                    )
+                    timings["audio_download"] = time.perf_counter() - stage_started
+                progress.set("analyze", "Анализирую звук и выбираю лучшие моменты.", 0.0)
+                def analysis_progress(value: float, stage: str):
+                    progress.set(stage, "Анализирую аудио и отбираю непересекающиеся фрагменты.", value)
+                moments = await clipper.find_moments(
+                    info, analysis_audio, duration, clip_length, requested_clips,
+                    progress=analysis_progress,
+                )
+            if not moments:
+                raise RuntimeError("Не удалось найти подходящие фрагменты.")
+
+            title = safe_name(info.get("title") or "video")
+            section_files: list[Path] = []
+            use_segments = full_source is None
+            if use_segments:
+                stage_started = time.perf_counter()
+                progress.set("download", "Пробую получить только выбранные фрагменты видео.", 0.0)
+                try:
+                    for index, moment in enumerate(moments, start=1):
+                        part = await clipper.download_video_section(
+                            url, job_dir, moment.start, moment.end, index,
+                            proxies=proxies, cookies=cookies,
+                            progress=progress.download_callback,
+                        )
+                        section_files.append(part)
+                        progress.set("download", f"Получен фрагмент {index}/{len(moments)}.", index / len(moments))
+                    timings["section_download"] = time.perf_counter() - stage_started
+                except Exception as section_error:
+                    use_segments = False
+                    log.warning("Источник не позволил скачать выбранные диапазоны; резервное полное скачивание: %s",
+                                str(section_error)[:350])
+                    for part in section_files:
+                        part.unlink(missing_ok=True)
+                    section_files.clear()
+
+            if not use_segments and full_source is None:
+                progress.set("download", "Включаю совместимый режим и скачиваю исходное видео целиком.", 0.0)
+                stage_started = time.perf_counter()
+                _, full_source = await clipper.download_video(
+                    url, job_dir, proxies=proxies, cookies=cookies,
+                    max_duration=MAX_VIDEO_MINUTES * 60,
+                    cobalt_url=COBALT_API_URL, cobalt_key=COBALT_API_KEY,
+                    progress=progress.download_callback,
+                )
+                timings["full_download_fallback"] = time.perf_counter() - stage_started
+
+            # Render/upload one by one to keep RAM and disk usage predictable.
+            for index, moment in enumerate(moments, start=1):
+                progress.set("render", f"✂️ Создаю клип {index} из {len(moments)}.", (index - 1) / len(moments))
+                output = job_dir / f"{title}_{index}.mp4"
+                if use_segments:
+                    clip_source = section_files[index - 1]
+                    section_duration = await clipper.probe_duration(clip_source)
+                    if section_duration <= 0:
+                        raise RuntimeError(f"Не удалось определить длительность фрагмента {index}.")
+                    local_moment = clipper.Moment(0.0, section_duration, moment.score, moment.source)
+                else:
+                    clip_source = full_source
+                    local_moment = moment
+                if clip_source is None:
+                    raise RuntimeError("Не найден источник для монтажа клипа.")
+
+                render_started = time.perf_counter()
+                await clipper.render_clip(
+                    clip_source, output, local_moment, settings["format"], MAX_FILE_MB
+                )
+                timings[f"render_{index}"] = time.perf_counter() - render_started
+
+                progress.set("upload", f"📨 Отправляю клип {index}/{len(moments)} в Telegram.", (index - 1) / len(moments))
+                upload_started = time.perf_counter()
+                sent_video = await message.answer_video(
+                    video=FSInputFile(output),
+                    caption=(
+                        f"🎁 <b>Зимний клип {index}/{len(moments)}</b>\n"
+                        f"⏱ {fmt_time(moment.start)} – {fmt_time(moment.end)}\n"
+                        f"🎯 Источник момента: {html.escape(moment.source)}\n"
+                        "❄️ Готов к Shorts / Reels / TikTok!\n"
+                        '<a href="https://t.me/WerthyCapVideos">📢 Больше видео — в нашей группе</a>'
+                    ),
+                    supports_streaming=True,
+                    request_timeout=900,
+                )
+                timings[f"upload_{index}"] = time.perf_counter() - upload_started
+                asyncio.create_task(delete_video_later(bot, sent_video.chat.id, sent_video.message_id))
+                output.unlink(missing_ok=True)
+                progress.set("render", f"✅ Отправлено {index} из {len(moments)} клипов.", index / len(moments))
+
+            log.info("WERTHYCAP_TIMINGS user_id=%s duration=%.1fs mode=%s timings=%s",
+                     user_id, duration, "segments" if use_segments else "full_fallback",
+                     json.dumps(timings, ensure_ascii=False))
+            await progress.stop(
+                f"🎉 <b>Готово! Все {len(moments)} клипов отправлены!</b>\n\n"
+                "☃️ Сохраняй, публикуй и собирай просмотры!\n"
+                "🎄 Хорошего настроения и залётов в рекомендации!\n\n"
+                '<a href="https://t.me/WerthyCapVideos">📢 Подписывайся на WerthyCapVideos</a>'
+            )
+            await send_winter_sticker(bot, message.chat.id, "happy")
+
+    except DownloadError as exc:
+        log.warning("Скачивание не удалось для user_id=%s: %s", user_id, exc)
+        await database.refund_request(user_id, credit)
+        await progress.stop(
+            "🥶 <b>Не удалось получить видео</b>\n\n"
+            f"{html.escape(str(exc)[:700])}\n\n"
+            "🎁 Запрос возвращён на баланс. Попробуй другую ссылку."
+        )
+        await send_winter_sticker(bot, message.chat.id, "sad")
+    except Exception as exc:
+        log.exception("Ошибка обработки видео для user_id=%s", user_id)
+        await database.refund_request(user_id, credit)
+        await progress.stop(
+            "🌨 <b>На зимней фабрике случилась ошибка</b>\n\n"
+            f"<code>{html.escape(str(exc)[:500])}</code>\n\n"
+            "🎁 Запрос возвращён. Попробуй ещё раз."
+        )
+        await send_winter_sticker(bot, message.chat.id, "sad")
+    finally:
+        if progress.task:
+            progress.task.cancel()
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+@router.message(F.text)
+async def on_link(message: Message, bot: Bot):
+    if not message.from_user or not allowed(message.from_user.id):
+        return
+    url = extract_url(message.text or message.caption or "")
+    if not url:
+        await message.answer("Пришли ссылку на видео, и я подготовлю клипы.")
+        return
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        await message.answer("Это некорректная ссылка. Пришли полную ссылку, начинающуюся с https://")
+        return
+    host = (parsed.hostname or "").lower()
+    PENDING_LINKS[message.from_user.id] = url
+    await message.answer(
+        "🔒 <b>Перед скачиванием подпишись на нашу группу.</b>\n\n"
+        "После подписки нажми «Продолжить». Проверка подписки отключена — бот не требует прав администратора.",
+        reply_markup=subscription_keyboard(),
+    )
+    return
+
+
+@router.message(F.sticker)
+async def on_sticker(message: Message):
+    if not message.from_user or not allowed(message.from_user.id):
+        return
+    file_id = message.sticker.file_id
+    if file_id not in STICKERS:
+        STICKERS.append(file_id)
+        STICKERS_FILE.write_text(json.dumps(STICKERS, ensure_ascii=False, indent=2), encoding="utf-8")
+        await message.answer("🎁 Добавил стикер в зимнюю коллекцию! Теперь буду отправлять его тебе.")
+    else:
+        await message.answer("☃️ Этот стикер уже есть в моей зимней коллекции!")
+
+
+async def webhook_handler(request: web.Request) -> web.Response:
+    log.info("Получен запрос Telegram webhook")
+    bot: Bot = request.app["bot"]
+    if WEBHOOK_SECRET:
+        received = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if received != WEBHOOK_SECRET:
+            return web.Response(status=403, text="forbidden")
+    try:
+        data = await request.json()
+        update_id = int(data.get("update_id", 0))
+        seen = request.app["seen_updates"]
+        if update_id in seen:
+            return web.Response(text="duplicate")
+        seen.add(update_id)
+        if len(seen) > 2000:
+            seen.clear()
+            seen.add(update_id)
+        update = Update.model_validate(data, context={"bot": bot})
+        task = asyncio.create_task(request.app["dp"].feed_update(bot, update))
+        request.app["background_tasks"].add(task)
+        def on_task_done(done_task):
+            request.app["background_tasks"].discard(done_task)
+            try:
+                done_task.result()
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Фоновая обработка Telegram update завершилась ошибкой")
+        task.add_done_callback(on_task_done)
+    except Exception:
+        log.exception("Ошибка принятия Telegram update")
+        return web.Response(status=500, text="update failed")
+    return web.Response(text="ok")
+
+
+async def health_handler(_request: web.Request) -> web.Response:
+    return web.json_response({"status": "ok", "service": "WerthyCap"})
+
+
+async def run_webhook(bot: Bot, dp: Dispatcher):
+    app = web.Application()
+    app["bot"] = bot
+    app["dp"] = dp
+    app["seen_updates"] = set()
+    app["background_tasks"] = set()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    app.router.add_post("/webhook", webhook_handler)
+
+    runner = web.AppRunner(app, access_log=log)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    webhook_target = f"{WEBHOOK_URL}/webhook"
+    await bot.set_webhook(
+        webhook_target,
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=dp.resolve_used_update_types(),
+        drop_pending_updates=False,
+    )
+    info = await bot.get_webhook_info()
+    log.info("Webhook запущен: %s, port=%s", webhook_target, port)
+    log.info("Webhook status: url=%s, pending=%s, last_error=%s, allowed_updates=%s", info.url, info.pending_update_count, info.last_error_message, info.allowed_updates)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await bot.delete_webhook()
+        await runner.cleanup()
+
+
+async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения Render.")
+    await database.init_db()
+    session = AiohttpSession(proxy=TG_PROXY) if TG_PROXY else AiohttpSession()
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    dp.include_router(router)
+    await bot.set_my_commands([
+        BotCommand(command="start", description="Запустить бота"),
+        BotCommand(command="help", description="Помощь"),
+        BotCommand(command="balance", description="Баланс запросов"),
+        BotCommand(command="buy", description="Купить вечный безлимит"),
+        BotCommand(command="ref", description="Пригласить друга"),
+        BotCommand(command="settings", description="Настройки клипов"),
+        BotCommand(command="admin", description="Админ-панель"),
+        BotCommand(command="dop", description="Выдать безлимит"),
+        BotCommand(command="users", description="Количество пользователей"),
+        BotCommand(command="stats", description="Статистика бота"),
+    ])
+    log.info("Бот авторизован: @%s", (await bot.get_me()).username)
+    try:
+        if WEBHOOK_URL:
+            await run_webhook(bot, dp)
+        else:
+            log.warning("WEBHOOK_URL не задан — запускаю polling.")
+            await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

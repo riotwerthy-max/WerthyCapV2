@@ -1,0 +1,23 @@
+services:
+  bot:
+    build: .
+    restart: always
+    env_file: .env
+    volumes:
+      - ./data:/app/data          # настройки, стикеры, cookies.txt
+    # depends_on: [warp]          # раскомментируй, если используешь WARP ниже
+
+  # ---- Необязательно: бесплатный обход через Cloudflare WARP ----
+  # Нужен, если сервер в РФ. Тогда в .env: PROXY=socks5://warp:1080
+  # warp:
+  #   image: caomingjun/warp
+  #   restart: always
+  #   environment:
+  #     - WARP_SLEEP=2
+  #   cap_add: [MKNOD, AUDIT_WRITE, NET_ADMIN]
+  #   device_cgroup_rules: ['c 10:200 rwm']
+  #   sysctls:
+  #     - net.ipv6.conf.all.disable_ipv6=0
+  #     - net.ipv4.conf.all.src_valid_mark=1
+  #   volumes:
+  #     - ./warp-data:/var/lib/cloudflare-warp

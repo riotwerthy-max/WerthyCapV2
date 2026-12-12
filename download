@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+data/cookies.txt
+data/*.db
+work/
+__pycache__/
+*.py[cod]
+tests/*.mp4
+.venv/
+venv/
