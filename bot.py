@@ -1064,19 +1064,32 @@ async def process_video(message: Message, url: str, bot: Bot):
             timings["section_download"] = time.perf_counter() - stage_started
 
             loop_overlay_path: Path | None = None
-            if settings.get("loop_overlay_enabled") and settings.get("loop_video_file_id"):
+            overlay_enabled = bool(settings.get("loop_overlay_enabled"))
+            overlay_file_id = settings.get("loop_video_file_id")
+            if overlay_enabled:
+                if not overlay_file_id:
+                    log.error("Залипалка включена, но Telegram file_id отсутствует; user_id=%s", user_id)
+                    raise RuntimeError("Залипалка включена, но файл не сохранён. Загрузи её заново в настройках.")
                 try:
-                    telegram_file = await bot.get_file(settings["loop_video_file_id"])
-                    if telegram_file.file_path:
-                        loop_overlay_path = job_dir / "loop_overlay.mp4"
-                        await bot.download_file(telegram_file.file_path, destination=loop_overlay_path)
-                        if not loop_overlay_path.is_file() or loop_overlay_path.stat().st_size == 0:
-                            loop_overlay_path = None
-                    else:
-                        loop_overlay_path = None
+                    telegram_file = await bot.get_file(overlay_file_id)
+                    if not telegram_file.file_path:
+                        raise RuntimeError("Telegram не вернул путь к файлу залипалки.")
+                    loop_overlay_path = job_dir / "loop_overlay_source"
+                    await bot.download_file(telegram_file.file_path, destination=loop_overlay_path)
+                    if not loop_overlay_path.is_file() or loop_overlay_path.stat().st_size == 0:
+                        raise RuntimeError("Telegram вернул пустой файл залипалки.")
+                    overlay_duration = await clipper.probe_duration(loop_overlay_path)
+                    if overlay_duration <= 0:
+                        raise RuntimeError("В загруженном файле не найден видеопоток.")
+                    log.info(
+                        "Залипалка загружена перед рендером: user_id=%s size=%.2fMB duration=%.2fs",
+                        user_id, loop_overlay_path.stat().st_size / 1024 / 1024, overlay_duration,
+                    )
                 except Exception as overlay_error:
-                    log.warning("Не удалось получить видео-залипалку: %s", str(overlay_error)[:250])
-                    loop_overlay_path = None
+                    log.exception("Не удалось подготовить залипалку user_id=%s", user_id)
+                    raise RuntimeError(
+                        "Не удалось загрузить твою залипалку. Нарезку без неё не отправляю — загрузи видео заново в настройках."
+                    ) from overlay_error
 
             # Render/upload one by one to keep RAM and disk usage predictable.
             for index, moment in enumerate(moments, start=1):
