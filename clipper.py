@@ -824,7 +824,7 @@ async def _transcribe_clip(src: Path, moment: Moment, work_dir: Path,
 
 async def render_clip(
     src: Path, out: Path, m: Moment, mode: str, max_mb: float,
-    overlay_path: Optional[Path] = None,
+    overlay_path: Optional[Path] = None, ad_path: Optional[Path] = None,
 ) -> Path:
     """Рендерит вертикальный клип; optional overlay loops silently across the lower half."""
     render_started = time.perf_counter()
@@ -848,11 +848,13 @@ async def render_clip(
             "format=yuv420p[v]"
         )
 
+    ad_insert_at = dur / 2 if ad_path and ad_path.is_file() else None
+
     # Субтитры включаются только при наличии GROQ_API_KEY; без ключа монтаж работает как обычно.
     subtitle_file: Optional[Path] = None
     if os.getenv("GROQ_API_KEY", "").strip():
         try:
-            subtitle_file = await _transcribe_clip(src, m, out.parent)
+            subtitle_file = await _transcribe_clip(src, m, out.parent, insert_at=ad_insert_at)
             if subtitle_file and subtitle_file.is_file():
                 escaped = str(subtitle_file.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
                 graph = graph.replace("[v]", "[vbase]") + f";[vbase]subtitles='{escaped}'[v]"
@@ -861,9 +863,43 @@ async def render_clip(
             log.warning("Субтитры не созданы; продолжаю без них: %s", str(exc)[:250])
             subtitle_file = None
 
-    budget_kbps = int(min(9000, max(650, (max_mb * 0.90 * 8 * 1024) / dur - 160)))
+    audio_map = "0:a:0?"
+    render_duration = dur
+    if ad_insert_at is not None:
+        ad_has_audio = await _has_audio(ad_path)
+        inputs += ["-i", str(ad_path)]
+        graph = graph.replace("[v]", "[mainv]")
+        mid = ad_insert_at
+        graph += (
+            f";[mainv]split=2[mainpre][mainpost];"
+            f"[mainpre]trim=duration={mid:.3f},setpts=PTS-STARTPTS[pre];"
+            f"[mainpost]trim=start={mid:.3f},setpts=PTS-STARTPTS[post];"
+            f"[2:v]trim=duration=5,setpts=PTS-STARTPTS,"
+            f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1[advert];"
+            "[pre][advert][post]concat=n=3:v=1:a=0[v]"
+        )
+        if has_audio:
+            audio_parts = (
+                f";[0:a:0]asplit=2[apre0][apost0];"
+                f"[apre0]atrim=duration={mid:.3f},asetpts=PTS-STARTPTS[apre];"
+                f"[apost0]atrim=start={mid:.3f},asetpts=PTS-STARTPTS[apost]"
+            )
+        else:
+            audio_parts = (
+                f";anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration={mid:.3f}[apre];"
+                f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration={max(0.1, dur-mid):.3f}[apost]"
+            )
+        if ad_has_audio:
+            audio_parts += ";[2:a:0]atrim=duration=5,asetpts=PTS-STARTPTS[aadvert]"
+        else:
+            audio_parts += ";anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=5[aadvert]"
+        graph += audio_parts + ";[apre][aadvert][apost]concat=n=3:v=0:a=1[a]"
+        audio_map = "[a]"
+        render_duration += 5.0
+
+    budget_kbps = int(min(9000, max(650, (max_mb * 0.90 * 8 * 1024) / render_duration - 160)))
     base = inputs + [
-        "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?",
+        "-filter_complex", graph, "-map", "[v]", "-map", audio_map,
         # Максимально быстрый CPU-рендер для Render Free (1 CPU / 512 MiB).
         # 25 fps и CRF 23 сохраняют нормальное качество Shorts при меньшем времени кодирования.
         "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "2",
@@ -872,6 +908,8 @@ async def render_clip(
         "-maxrate", f"{budget_kbps}k", "-bufsize", f"{budget_kbps * 2}k",
         "-crf", "23", "-movflags", "+faststart",
     ]
+    if ad_insert_at is not None:
+        base += ["-t", f"{render_duration:.3f}"]
     try:
         await _run_ffmpeg(base + [str(out)])
         size_mb = out.stat().st_size / 1024 / 1024
