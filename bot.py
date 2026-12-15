@@ -899,7 +899,8 @@ class WinterProgress:
         pos = self.tip_index % 10
         cells[pos] = "🟦"
         if pos > 0:
-            cells[pos - 1] = "🔹"        return "".join(cells)
+            cells[pos - 1] = "🔹"
+        return "".join(cells)
 
     def render(self) -> str:
         tips = self.TIPS.get(self.stage, self.TIPS["download"])
