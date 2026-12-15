@@ -849,6 +849,11 @@ async def render_clip(
         )
 
     ad_insert_at = dur / 2 if ad_path and ad_path.is_file() else None
+    if ad_insert_at is not None:
+        log.info(
+            "Рекламная вставка: file=%s position=%.3fs/%.3fs (ровно середина), duration=5.000s",
+            ad_path.name, ad_insert_at, dur,
+        )
 
     # Субтитры включаются только при наличии GROQ_API_KEY; без ключа монтаж работает как обычно.
     subtitle_file: Optional[Path] = None
