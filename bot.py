@@ -92,6 +92,7 @@ if DEFAULT_FORMAT not in ("blur", "crop"):
     DEFAULT_FORMAT = "blur"
 
 OWNER_ID = 6038097684
+UNLIMITED_USER_IDS = {OWNER_ID, 9232896834}  # владелец и его друг
 ALLOWED_USERS = {int(x) for x in re.findall(r"\d+", os.getenv("ALLOWED_USERS", ""))}
 BASE = Path(__file__).resolve().parent
 DATA = BASE / "data"
@@ -113,7 +114,7 @@ job_semaphore = asyncio.Semaphore(MAX_PARALLEL_JOBS)
 
 
 def is_admin(user_id: int) -> bool:
-    return user_id == OWNER_ID
+    return user_id in UNLIMITED_USER_IDS
 
 
 def allowed(user_id: int) -> bool:
