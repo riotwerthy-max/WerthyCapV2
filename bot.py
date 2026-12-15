@@ -204,12 +204,24 @@ def main_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💎 Баланс", callback_data="balance"),
          InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="🦌 Позвать друга", callback_data="ref"),
-         InlineKeyboardButton(text="⭐ Premium тарифы", callback_data="buy")],
+         InlineKeyboardButton(text="⭐ Premium", callback_data="premium")],
         [InlineKeyboardButton(text="🎡 Колесо фортуны", callback_data="fortune"),
          InlineKeyboardButton(text="ℹ️ О боте", callback_data="about")],
-        [InlineKeyboardButton(text="💎 Возможности Premium", callback_data="premium")],
         [InlineKeyboardButton(text="📢 Наш канал с видео", url="https://t.me/WerthyCapVideos")],
     ])
+
+
+def section_keyboard(back: str = "home", back_label: str = "⬅️ Главное меню") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=back_label, callback_data=back)]
+    ])
+
+
+async def show_section(query: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup | None = None) -> None:
+    try:
+        await query.message.edit_text(text, reply_markup=keyboard or section_keyboard())
+    except Exception:
+        await query.message.answer(text, reply_markup=keyboard or section_keyboard())
 
 
 def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
@@ -249,10 +261,10 @@ async def balance_text(user_id: int) -> str:
 
 def premium_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="START — 50 звёзд", callback_data="buy_tier:50")],
-        [InlineKeyboardButton(text="PRO — 100 звёзд", callback_data="buy_tier:100")],
-        [InlineKeyboardButton(text="MAX — 200 звёзд", callback_data="buy_tier:200")],
-        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
+        [InlineKeyboardButton(text="Купить START · 50 ⭐", callback_data="buy_tier:50")],
+        [InlineKeyboardButton(text="Купить PRO · 100 ⭐", callback_data="buy_tier:100")],
+        [InlineKeyboardButton(text="Купить MAX · 200 ⭐", callback_data="buy_tier:200")],
+        [InlineKeyboardButton(text="⬅️ Главное меню", callback_data="home")],
     ])
 
 
@@ -482,12 +494,12 @@ async def cb_guide(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
-    await query.message.answer(
-        "🎬 <b>БЫСТРЫЙ СТАРТ</b>\n\n"
-        "Пришли общедоступную ссылку с Rutube или VK Видео — я нарежу его на короткие вертикальные ролики.\n\n"
-        "❄️ Пока идёт обработка, смотри на живой индикатор: он показывает текущий этап.\n"
-        "⚙️ Длину и оформление можно поменять в настройках.",
-        reply_markup=main_keyboard(),
+    await show_section(
+        query,
+        "🎬 <b>СОЗДАТЬ ДВА КЛИПА</b>\n\n"
+        "Отправь ссылку на общедоступное видео с Rutube или VK Видео.\n"
+        "Я выберу два интересных момента, смонтирую вертикальные ролики и пришлю их сюда.\n\n"
+        "Настройки длины и оформления можно изменить в разделе «Настройки».",
     )
     await query.answer()
 
@@ -509,44 +521,51 @@ async def cb_gifts(query: CallbackQuery):
             f"🎁 Бесплатный запрос сегодня: {'ещё доступен' if user['daily_available'] else 'уже использован'}\n"
             f"✨ Бонусных запросов: {user['bonus_requests']}"
         )
-    await query.message.answer(
-        "🎁 <b>ТВОИ БЕСПЛАТНЫЕ ПЛЮШКИ</b>\n\n"
+    await show_section(
+        query,
+        "🎁 <b>ТВОИ БОНУСЫ</b>\n\n"
         f"{status}\n\n"
         "🦌 Пригласи друга — получишь +1 запрос, когда он впервые запустит бота по твоей ссылке.\n"
         "Никаких заданий и скрытых условий.",
-        reply_markup=main_keyboard(),
     )
     await query.answer()
 
 
-@router.callback_query(F.data == "premium")
+@router.callback_query(F.data.in_({"premium", "buy"}))
 async def cb_premium(query: CallbackQuery):
-    user = await database.get_user(query.from_user.id)
-    tier = user["premium_tier"]
-    current = "Сейчас активен: вечный безлимит." if tier >= 3 else (
-        f"Сейчас активен тариф {('START' if tier == 1 else 'PRO')}." if tier else "Сейчас активен бесплатный тариф."
-    )
-    await query.message.answer(
-        "WERTHYCAP PREMIUM\n\n"
-        f"{current}\n\n"
-        "START — 50 ⭐\n"
-        "• 3 обработки в день\n• 2 клипа до 30 секунд\n\n"
-        "PRO — 100 ⭐\n"
-        "• 10 обработок в день\n• 2 клипа до 45 секунд\n\n"
-        "MAX — 200 ⭐\n"
-        "• Безлимит обработок\n• 2 клипа до 60 секунд\n\n"
-        "Все покупки действуют навсегда. Тариф можно повысить в любой момент.",
-        reply_markup=premium_keyboard(),
-    )
-    await query.answer()
-
-
-@router.callback_query(F.data == "buy")
-async def cb_buy(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
-    await query.message.answer("Выбери тариф WerthyCap Premium:", reply_markup=premium_keyboard())
+    user = await database.get_user(query.from_user.id)
+    tier = user["premium_tier"]
+    current = (
+        "👑 Сейчас активен MAX — безлимит."
+        if tier >= 3 else
+        f"💎 Сейчас активен {('START' if tier == 1 else 'PRO')}."
+        if tier else
+        "Сейчас активен бесплатный тариф."
+    )
+    premium_text = (
+        "💎 <b>WERTHYCAP PREMIUM</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{current}\n\n"
+        "🟦 <b>START · 50 ⭐</b>\n"
+        "• 3 обработки каждый день\n"
+        "• 2 клипа в каждой обработке\n"
+        "• Длина каждого клипа до 30 секунд\n\n"
+        "🟪 <b>PRO · 100 ⭐</b>\n"
+        "• 10 обработок каждый день\n"
+        "• 2 клипа в каждой обработке\n"
+        "• Длина каждого клипа до 45 секунд\n\n"
+        "🟨 <b>MAX · 200 ⭐</b>\n"
+        "• Безлимит обработок\n"
+        "• 2 клипа в каждой обработке\n"
+        "• Длина каждого клипа до 60 секунд\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Покупка навсегда. Можно повысить тариф в любой момент. "
+        "Оплата — Telegram Stars."
+    )
+    await show_section(query, premium_text, premium_keyboard())
     await query.answer()
 
 
@@ -639,13 +658,11 @@ async def cb_about(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
-    await query.message.answer(
-        "❄️ <b>WERTHYCAP — ТВОЯ ЗИМНЯЯ ВИДЕОМАСТЕРСКАЯ</b>\n\n"
-        "🎥 Превращаю длинные видео в короткие клипы для TikTok, Shorts и Reels.\n"
-        "✨ Показываю процесс обработки в реальном времени.\n"
-        "🎁 Каждый день — бесплатная возможность попробовать.\n\n"
-        "<i>Отправь ссылку на видео, чтобы начать!</i>",
-        reply_markup=main_keyboard(),
+    await show_section(
+        query,
+        "❄️ <b>WERTHYCAP — ВИДЕОМАСТЕРСКАЯ</b>\n\n"
+        "Превращаю длинные видео в два коротких вертикальных клипа для TikTok, Shorts и Reels.\n"
+        "Показываю этапы обработки, поддерживаю собственную залипалку и тарифы Premium.",
     )
     await query.answer()
 
@@ -655,7 +672,7 @@ async def cb_balance(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
-    await query.message.answer(await balance_text(query.from_user.id), reply_markup=main_keyboard())
+    await show_section(query, "💎 <b>ТВОЙ БАЛАНС</b>\n\n" + await balance_text(query.from_user.id))
     await query.answer()
 
 
@@ -666,13 +683,13 @@ async def cb_ref(query: CallbackQuery, bot: Bot):
         return
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{query.from_user.id}"
-    await query.message.answer(f"Твоя пригласительная ссылка:\n{html.escape(link)}")
+    await show_section(query, "🦌 <b>ПРИГЛАСИ ДРУГА</b>\n\nТвоя ссылка:\n<code>" + html.escape(link) + "</code>\n\nЗа каждого нового приглашённого друга начисляется +1 бонусный запрос.")
     await query.answer()
 
 
 @router.callback_query(F.data == "settings")
 async def cb_settings(query: CallbackQuery):
-    await query.message.answer("Настройки клипов:", reply_markup=settings_keyboard(query.from_user.id))
+    await show_section(query, "⚙️ <b>НАСТРОЙКИ КЛИПОВ</b>\n\nВыбери параметры. Изменения сохраняются автоматически.", settings_keyboard(query.from_user.id))
     await query.answer()
 
 
@@ -681,7 +698,7 @@ async def cb_format(query: CallbackQuery):
     value = query.data.split(":", 1)[1]
     if value in ("blur", "crop"):
         set_user_setting(query.from_user.id, "format", value)
-    await query.message.edit_reply_markup(reply_markup=settings_keyboard(query.from_user.id))
+    await show_section(query, "⚙️ <b>НАСТРОЙКИ КЛИПОВ</b>\n\nИзменения сохранены.", settings_keyboard(query.from_user.id))
     await query.answer("Сохранено")
 
 
@@ -700,14 +717,18 @@ async def cb_length(query: CallbackQuery):
         await query.answer("Сохранено")
     else:
         await query.answer(f"Твой тариф поддерживает клипы до {max_length} секунд. Повысить тариф можно в Premium.", show_alert=True)
-    await query.message.edit_reply_markup(reply_markup=settings_keyboard(query.from_user.id))
+    await show_section(query, "⚙️ <b>НАСТРОЙКИ КЛИПОВ</b>\n\nПараметры обновлены.", settings_keyboard(query.from_user.id))
 
 
 @router.callback_query(F.data == "loop:upload")
 async def cb_loop_upload(query: CallbackQuery):
     PENDING_LOOP_UPLOAD.add(query.from_user.id)
-    await query.message.answer(
-        "Отправь видео для залипалки. Оно будет без звука занимать нижнюю половину первого клипа и автоматически повторяться до конца клипа."
+    await show_section(
+        query,
+        "🌀 <b>ЗАГРУЗКА ЗАЛИПАЛКИ</b>\n\n"
+        "Отправь видео файлом или обычным видео. Оно будет без звука занимать нижнюю половину первого клипа и повторяться до конца.\n\n"
+        "Ограничение: до 20 МБ.",
+        section_keyboard("settings", "⬅️ Назад к настройкам"),
     )
     await query.answer("Жду видео")
 
@@ -716,7 +737,7 @@ async def cb_loop_upload(query: CallbackQuery):
 async def cb_loop_off(query: CallbackQuery):
     PENDING_LOOP_UPLOAD.discard(query.from_user.id)
     set_user_setting(query.from_user.id, "loop_overlay_enabled", False)
-    await query.message.answer("Залипалка отключена. Обе нарезки будут без неё.")
+    await show_section(query, "🌀 Залипалка отключена. Обе нарезки будут без неё.", settings_keyboard(query.from_user.id))
     await query.answer("Выключено")
 
 
@@ -740,7 +761,7 @@ async def cb_subscription_continue(query: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data == "home")
 async def cb_home(query: CallbackQuery):
-    await query.message.answer("🏠 <b>ГЛАВНОЕ МЕНЮ</b>\n\nВыбери, что хочешь сделать:", reply_markup=main_keyboard())
+    await show_section(query, "🏠 <b>WERTHYCAP · ГЛАВНОЕ МЕНЮ</b>\n\nВыбери раздел или просто отправь ссылку на видео:", main_keyboard())
     await query.answer()
 
 
