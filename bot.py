@@ -175,10 +175,6 @@ def user_settings(user_id: int) -> dict:
         "ad_video_file_id": value.get("ad_video_file_id"),
         "loop_video_file_id": value.get("loop_video_file_id"),
         "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
-        "loop_video_file_id": value.get("loop_video_file_id"),
-        "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
-        "loop_video_file_id": value.get("loop_video_file_id"),
-        "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
     }
 
 
@@ -208,7 +204,7 @@ def main_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="💎 Баланс", callback_data="balance"),
          InlineKeyboardButton(text="⚙️ Настройки", callback_data="settings")],
         [InlineKeyboardButton(text="🦌 Позвать друга", callback_data="ref"),
-         InlineKeyboardButton(text="⭐ Безлимит", callback_data="buy")],
+         InlineKeyboardButton(text="⭐ Premium тарифы", callback_data="buy")],
         [InlineKeyboardButton(text="🎡 Колесо фортуны", callback_data="fortune"),
          InlineKeyboardButton(text="ℹ️ О боте", callback_data="about")],
         [InlineKeyboardButton(text="💎 Возможности Premium", callback_data="premium")],
@@ -236,13 +232,18 @@ def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
 
 async def balance_text(user_id: int) -> str:
     u = await database.get_user(user_id)
-    if u["unlimited"]:
-        return "Тариф: вечный безлимит.\nЗапросы не ограничены."
+    tier = u["premium_tier"]
+    if tier >= 3:
+        return "Тариф: Premium MAX.\nЗапросы не ограничены.\nДлина клипа — до 60 секунд."
+    if tier == 2:
+        return f"Тариф: Premium PRO.\nОсталось обработок сегодня: {u['premium_remaining']} из 10.\nДлина клипа — до 45 секунд."
+    if tier == 1:
+        return f"Тариф: Premium START.\nОсталось обработок сегодня: {u['premium_remaining']} из 3.\nДлина клипа — до 30 секунд."
     daily = "доступен" if u["daily_available"] else "использован"
     return (
-        f"❄️ Ежедневный бесплатный запрос: {daily}\n"
+        f"❄️ Ежедневная бесплатная обработка: {daily}\n"
         f"🎁 Бонусные запросы: {u['bonus_requests']}\n"
-        "🎄 Безлимит навсегда: 100 ⭐"
+        "💎 Premium тарифы: 50 / 100 / 200 ⭐"
     )
 
 
@@ -296,12 +297,11 @@ async def cmd_start(message: Message, bot: Bot):
         "❄️ <b>WERTHYCAP · ЗИМНЯЯ ВИДЕОМАСТЕРСКАЯ</b>\n\n"
         "Привет! Я превращаю длинные видео в яркие клипы для TikTok, Shorts и Reels.\n\n"
         "🎬 <b>Отправь ссылку на видео с Rutube или VK Видео</b> — дальше всё сделаю сам.\n\n"
-        "🎁 1 бесплатная нарезка каждый день\n"
-        "🌀 Бесплатная залипалка в нижней половине клипа\n"
+        "🎁 1 бесплатная обработка каждый день\n"
+        "🌀 Своя залипалка в нижней половине первого клипа\n"
         "🦌 +1 запрос за нового приглашённого друга\n"
         "⚙️ Настройки длины и оформления\n"
-        "⭐ Вечный безлимит — 100 Telegram Stars\n"
-        "💎 Premium: рекламное видео целиком вставляется в клипы\n"
+        "⭐ Premium: тарифы от 50 до 200 Telegram Stars\n"
         "🎡 Колесо фортуны: шанс получить бонусную нарезку\n\n"
         "<i>Выбирай раздел меню или сразу отправляй видео!</i>",
         reply_markup=main_keyboard(),
@@ -374,7 +374,7 @@ async def cmd_help(message: Message):
         "③ Получи готовые вертикальные клипы и публикуй их!\n\n"
         "🎁 <b>Бесплатные возможности</b>\n"
         "• 1 бесплатная нарезка каждый день\n"
-        "• Залипалка в нижней половине каждого клипа\n"
+        "• Можно загрузить свою залипалку для первого клипа\n"
         "• +1 бонус за каждого нового приглашённого друга\n"
         "• Настройка длины и оформления клипов\n"
         "• Поддержка Rutube и VK Видео; YouTube временно недоступен\n\n"
@@ -498,8 +498,12 @@ async def cb_gifts(query: CallbackQuery):
         await query.answer()
         return
     user = await database.get_user(query.from_user.id)
-    if user["unlimited"]:
-        status = "👑 У тебя активен вечный безлимит!"
+    if user["premium_tier"] >= 3:
+        status = "👑 Активен Premium MAX — безлимит."
+    elif user["premium_tier"] == 2:
+        status = f"💎 Активен Premium PRO — осталось сегодня: {user['premium_remaining']} из 10."
+    elif user["premium_tier"] == 1:
+        status = f"💎 Активен Premium START — осталось сегодня: {user['premium_remaining']} из 3."
     else:
         status = (
             f"🎁 Бесплатный запрос сегодня: {'ещё доступен' if user['daily_available'] else 'уже использован'}\n"
