@@ -1171,7 +1171,7 @@ async def on_link(message: Message, bot: Bot):
     return
 
 
-@router.message(F.video)
+@router.message(F.video | F.document)
 async def on_loop_video(message: Message, bot: Bot):
     if not message.from_user or not allowed(message.from_user.id):
         return
@@ -1179,18 +1179,26 @@ async def on_loop_video(message: Message, bot: Bot):
     if user_id not in PENDING_LOOP_UPLOAD:
         await message.answer("Чтобы установить это видео как залипалку, сначала нажми «Загрузить залипалку» в настройках.")
         return
-    video = message.video
-    if not video:
+
+    # Telegram may send an uploaded video as either Video or Document.
+    media = message.video or message.document
+    if not media:
         return
-    if video.file_size and video.file_size > 20 * 1024 * 1024:
+    if message.document and not (message.document.mime_type or "").startswith("video/"):
+        await message.answer("Это не видео. Отправь видео обычным способом или как файл.")
+        return
+    if media.file_size and media.file_size > 20 * 1024 * 1024:
         await message.answer("Видео слишком большое. Отправь файл размером до 20 МБ.")
         return
-    set_user_setting(user_id, "loop_video_file_id", video.file_id)
+
+    set_user_setting(user_id, "loop_video_file_id", media.file_id)
     set_user_setting(user_id, "loop_overlay_enabled", True)
     PENDING_LOOP_UPLOAD.discard(user_id)
     target = PENDING_LOOP_MESSAGES.pop(user_id, None)
+    log.info("Залипалка сохранена для user_id=%s; upload_type=%s; size=%s",
+             user_id, "document" if message.document else "video", media.file_size)
     confirmation = (
-        "🌀 <b>ЗАЛИПАЛКА СОХРАНЕНА</b>\n\n"
+        "🌀 <b>ЗАЛИПАЛКА СОХРАНЕНА</b>\\n\\n"
         "Она включена: будет без звука в нижней половине первого клипа. "
         "Второй клип останется обычным."
     )
