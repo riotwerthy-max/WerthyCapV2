@@ -867,6 +867,7 @@ async def render_clip(
     render_duration = dur
     if ad_insert_at is not None:
         ad_has_audio = await _has_audio(ad_path)
+        ad_input_index = 2 if overlay_path and overlay_path.is_file() else 1
         inputs += ["-i", str(ad_path)]
         graph = graph.replace("[v]", "[mainv]")
         mid = ad_insert_at
@@ -874,7 +875,7 @@ async def render_clip(
             f";[mainv]split=2[mainpre][mainpost];"
             f"[mainpre]trim=duration={mid:.3f},setpts=PTS-STARTPTS[pre];"
             f"[mainpost]trim=start={mid:.3f},setpts=PTS-STARTPTS[post];"
-            f"[2:v]trim=duration=5,setpts=PTS-STARTPTS,"
+            f"[{ad_input_index}:v]tpad=stop_mode=clone:stop_duration=5,trim=duration=5,setpts=PTS-STARTPTS,"
             f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1[advert];"
             "[pre][advert][post]concat=n=3:v=1:a=0[v]"
         )
@@ -890,7 +891,7 @@ async def render_clip(
                 f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration={max(0.1, dur-mid):.3f}[apost]"
             )
         if ad_has_audio:
-            audio_parts += ";[2:a:0]atrim=duration=5,asetpts=PTS-STARTPTS[aadvert]"
+            audio_parts += f";[{ad_input_index}:a:0]apad=pad_dur=5,atrim=duration=5,asetpts=PTS-STARTPTS[aadvert]"
         else:
             audio_parts += ";anullsrc=channel_layout=stereo:sample_rate=44100,atrim=duration=5[aadvert]"
         graph += audio_parts + ";[apre][aadvert][apost]concat=n=3:v=0:a=1[a]"
