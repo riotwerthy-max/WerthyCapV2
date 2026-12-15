@@ -297,8 +297,7 @@ async def cmd_start(message: Message, bot: Bot):
         return
     args = (message.text or "").split(maxsplit=1)
     referrer_id = None
-    if len(args) > 1:
-        m = re.fullmatch(r"ref_(\d+)", args[1].strip())
+    if len(args) > 1:        m = re.fullmatch(r"ref_(\d+)", args[1].strip())
         if m:
             referrer_id = int(m.group(1))
     is_new, referral_awarded = await database.register_user(user_id, referrer_id)
@@ -313,7 +312,9 @@ async def cmd_start(message: Message, bot: Bot):
     await message.answer(
         "❄️ <b>WERTHYCAP · ЗИМНЯЯ ВИДЕОМАСТЕРСКАЯ</b>\n\n"
         "Привет! Я превращаю длинные видео в яркие клипы для TikTok, Shorts и Reels.\n\n"
-        "🎬 <b>Отправь ссылку на видео с Rutube или VK Видео</b> — дальше всё сделаю сам.\n\n"
+        "⚠️ <b>YouTube временно не работает</b> из-за технических проблем.\n"
+        "Пока принимаю ссылки с <b>Rutube</b>.\n\n"
+        "🎬 <b>Отправь ссылку на видео с Rutube</b> — дальше всё сделаю сам.\n\n"
         "🎁 1 бесплатная обработка каждый день\n"
         "🌀 Своя залипалка в нижней половине первого клипа\n"
         "🦌 +1 запрос за нового приглашённого друга\n"
@@ -597,8 +598,7 @@ def fortune_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-@router.callback_query(F.data == "fortune")
-async def cb_fortune(query: CallbackQuery):
+@router.callback_query(F.data == "fortune")async def cb_fortune(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
@@ -897,8 +897,7 @@ class WinterProgress:
         pos = self.tip_index % 10
         cells[pos] = "🟦"
         if pos > 0:
-            cells[pos - 1] = "🔹"
-        return "".join(cells)
+            cells[pos - 1] = "🔹"        return "".join(cells)
 
     def render(self) -> str:
         tips = self.TIPS.get(self.stage, self.TIPS["download"])
@@ -1197,8 +1196,7 @@ async def process_video(message: Message, url: str, bot: Bot):
                         f"🎁 <b>Зимний клип {index}/{len(moments)}</b>\n"
                         f"⏱ {fmt_time(moment.start)} – {fmt_time(moment.end)}\n"
                         f"🎯 Источник момента: {html.escape(moment.source)}\n"
-                        "❄️ Готов к Shorts / Reels / TikTok!\n"
-                        '<a href="https://t.me/WerthyCapVideos">📢 Больше видео — в нашей группе</a>'
+                        "❄️ Готов к Shorts / Reels / TikTok!\n"                        '<a href="https://t.me/WerthyCapVideos">📢 Больше видео — в нашей группе</a>'
                     ),
                     supports_streaming=True,
                     request_timeout=900,
