@@ -598,7 +598,8 @@ def fortune_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
     ])
 
-@router.callback_query(F.data == "fortune")async def cb_fortune(query: CallbackQuery):
+@router.callback_query(F.data == "fortune")
+async def cb_fortune(query: CallbackQuery):
     if not allowed(query.from_user.id):
         await query.answer()
         return
