@@ -461,7 +461,7 @@ async def download_video_section(url: str, workdir: Path, start: float, end: flo
                     "cachedir": False,
                     "retries": 1,
                     "fragment_retries": 1,
-                    "concurrent_fragment_downloads": 8,
+                    "concurrent_fragment_downloads": 1,
                     "socket_timeout": 20,
                     "progress_hooks": [hook],
                 }
