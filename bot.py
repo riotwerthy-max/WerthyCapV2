@@ -297,7 +297,8 @@ async def cmd_start(message: Message, bot: Bot):
         return
     args = (message.text or "").split(maxsplit=1)
     referrer_id = None
-    if len(args) > 1:        m = re.fullmatch(r"ref_(\d+)", args[1].strip())
+    if len(args) > 1:
+        m = re.fullmatch(r"ref_(\d+)", args[1].strip())
         if m:
             referrer_id = int(m.group(1))
     is_new, referral_awarded = await database.register_user(user_id, referrer_id)
@@ -596,7 +597,6 @@ def fortune_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🎡 Крутить ещё раз", callback_data="fortune")],
         [InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")],
     ])
-
 
 @router.callback_query(F.data == "fortune")async def cb_fortune(query: CallbackQuery):
     if not allowed(query.from_user.id):
