@@ -882,12 +882,10 @@ async def process_video(message: Message, url: str, bot: Bot):
                     progress=progress.download_callback,
                 )
 
-            # Два коротких диапазона скачиваются параллельно.
+            # Скачиваем фрагменты строго по одному: на бесплатном Render лимит RAM 512 МБ.
             try:
-                section_files = list(await asyncio.gather(*[
-                    fetch_section(index, moment)
-                    for index, moment in enumerate(moments, start=1)
-                ]))
+                for index, moment in enumerate(moments, start=1):
+                    section_files.append(await fetch_section(index, moment))
             except Exception as section_error:
                 log.warning("Не удалось получить выбранные диапазоны: %s", str(section_error)[:350])
                 raise DownloadError(
