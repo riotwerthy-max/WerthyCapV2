@@ -125,7 +125,7 @@ SUBSCRIPTION_URL = "https://t.me/WerthyCapVideos"
 VIDEO_TTL_SECONDS = 10 * 60
 PENDING_LINKS: dict[int, str] = {}
 PENDING_LOOP_UPLOAD: set[int] = set()
-PENDING_LOOP_UPLOAD: set[int] = set()
+PENDING_LOOP_MESSAGES: dict[int, tuple[int, int]] = {}
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
@@ -603,7 +603,8 @@ async def cb_fortune(query: CallbackQuery):
     result = ["7️⃣", "7️⃣", "7️⃣"] if won else [random.choice(symbols) for _ in range(3)]
     if not won and result[0] == result[1] == result[2]:
         result[2] = symbols[(symbols.index(result[2]) + 1) % len(symbols)]
-    spin_message = await query.message.answer(
+    spin_message = query.message
+    await spin_message.edit_text(
         "🎡 <b>КОЛЕСО ФОРТУНЫ WERTHYCAP</b>\n\n"
         "✨ <b>Запускаю барабан удачи…</b>\n"
         "🎰　❄️　🍀　⭐\n\n"
@@ -723,6 +724,7 @@ async def cb_length(query: CallbackQuery):
 @router.callback_query(F.data == "loop:upload")
 async def cb_loop_upload(query: CallbackQuery):
     PENDING_LOOP_UPLOAD.add(query.from_user.id)
+    PENDING_LOOP_MESSAGES[query.from_user.id] = (query.message.chat.id, query.message.message_id)
     await show_section(
         query,
         "🌀 <b>ЗАГРУЗКА ЗАЛИПАЛКИ</b>\n\n"
@@ -745,7 +747,13 @@ async def cb_loop_off(query: CallbackQuery):
 async def cb_loop_status(query: CallbackQuery):
     settings = user_settings(query.from_user.id)
     state = "включена для первого клипа" if settings["loop_overlay_enabled"] and settings["loop_video_file_id"] else "выключена"
-    await query.answer(f"Залипалка {state}.", show_alert=True)
+    await show_section(
+        query,
+        f"🌀 <b>ЗАЛИПАЛКА</b>\n\nСейчас {state}.\n"
+        "Она занимает нижнюю половину первого клипа, повторяется до конца и не добавляет свой звук.",
+        settings_keyboard(query.from_user.id),
+    )
+    await query.answer()
 
 
 @router.callback_query(F.data == "subscription_continue")
@@ -1164,7 +1172,7 @@ async def on_link(message: Message, bot: Bot):
 
 
 @router.message(F.video)
-async def on_loop_video(message: Message):
+async def on_loop_video(message: Message, bot: Bot):
     if not message.from_user or not allowed(message.from_user.id):
         return
     user_id = message.from_user.id
@@ -1180,7 +1188,22 @@ async def on_loop_video(message: Message):
     set_user_setting(user_id, "loop_video_file_id", video.file_id)
     set_user_setting(user_id, "loop_overlay_enabled", True)
     PENDING_LOOP_UPLOAD.discard(user_id)
-    await message.answer("Залипалка сохранена и включена. Она появится без звука в нижней половине первого клипа; второй клип останется обычным.")
+    target = PENDING_LOOP_MESSAGES.pop(user_id, None)
+    confirmation = (
+        "🌀 <b>ЗАЛИПАЛКА СОХРАНЕНА</b>\n\n"
+        "Она включена: будет без звука в нижней половине первого клипа. "
+        "Второй клип останется обычным."
+    )
+    if target:
+        try:
+            await bot.edit_message_text(
+                confirmation, chat_id=target[0], message_id=target[1],
+                reply_markup=settings_keyboard(user_id),
+            )
+            return
+        except Exception:
+            log.exception("Не удалось обновить экран настроек после загрузки залипалки")
+    await message.answer(confirmation, reply_markup=settings_keyboard(user_id))
 
 
 @router.message(F.sticker)
