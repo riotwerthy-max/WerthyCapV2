@@ -174,6 +174,7 @@ def user_settings(user_id: int) -> dict:
         "format": value.get("format", DEFAULT_FORMAT) if value.get("format") in ("blur", "crop") else DEFAULT_FORMAT,
         "length": int(value.get("length", CLIP_SECONDS)) if str(value.get("length", CLIP_SECONDS)).isdigit() else CLIP_SECONDS,
         "ad_video_file_id": value.get("ad_video_file_id"),
+        "ad_video_enabled": bool(value.get("ad_video_enabled", bool(value.get("ad_video_file_id")))),
         "loop_video_file_id": value.get("loop_video_file_id"),
         "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
     }
@@ -237,11 +238,11 @@ def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text=f"45 сек{' ✓' if s['length'] == 45 else ''}", callback_data="length:45"),
          InlineKeyboardButton(text=f"60 сек{' ✓' if s['length'] == 60 else ''}", callback_data="length:60")],
         [InlineKeyboardButton(text="Загрузить залипалку", callback_data="loop:upload"),
-         InlineKeyboardButton(text="Без залипалки", callback_data="loop:off")],
+         InlineKeyboardButton(text=("Выключить залипалку" if s["loop_overlay_enabled"] else "Включить залипалку"), callback_data=("loop:off" if s["loop_overlay_enabled"] else "loop:on"))],
         [InlineKeyboardButton(text=("Залипалка включена" if s["loop_overlay_enabled"] and s["loop_video_file_id"] else "Залипалка выключена"), callback_data="loop:status")],
         [InlineKeyboardButton(text="Загрузить рекламу · 5 сек", callback_data="ad:upload"),
-         InlineKeyboardButton(text="Отключить рекламу", callback_data="ad:off")],
-        [InlineKeyboardButton(text=("Реклама загружена" if s["ad_video_file_id"] else "Реклама не загружена"), callback_data="ad:status")],
+         InlineKeyboardButton(text=("Выключить рекламу" if s["ad_video_enabled"] else "Включить рекламу"), callback_data=("ad:off" if s["ad_video_enabled"] else "ad:on"))],
+        [InlineKeyboardButton(text=("Реклама включена" if s["ad_video_file_id"] and s["ad_video_enabled"] else "Реклама выключена" if s["ad_video_file_id"] else "Реклама не загружена"), callback_data="ad:status")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
     ])
 
@@ -397,7 +398,6 @@ async def cmd_help(message: Message):
         "Выбирай нужный раздел в меню ниже.",
         reply_markup=main_keyboard(),
     )
-
 
 @router.message(Command("balance"))
 async def cmd_balance(message: Message):
@@ -750,9 +750,20 @@ async def cb_ad_upload(query: CallbackQuery):
 @router.callback_query(F.data == "ad:off")
 async def cb_ad_off(query: CallbackQuery):
     PENDING_AD_UPLOAD.discard(query.from_user.id)
-    set_user_setting(query.from_user.id, "ad_video_file_id", None)
-    await show_section(query, "📢 Рекламный баннер отключён.", settings_keyboard(query.from_user.id))
-    await query.answer("Реклама отключена")
+    set_user_setting(query.from_user.id, "ad_video_enabled", False)
+    await show_section(query, "📢 Реклама выключена. Видео сохранено — повторно загружать не нужно.", settings_keyboard(query.from_user.id))
+    await query.answer("Реклама выключена")
+
+
+@router.callback_query(F.data == "ad:on")
+async def cb_ad_on(query: CallbackQuery):
+    settings = user_settings(query.from_user.id)
+    if not settings.get("ad_video_file_id"):
+        await query.answer("Сначала загрузи рекламное видео.", show_alert=True)
+        return
+    set_user_setting(query.from_user.id, "ad_video_enabled", True)
+    await show_section(query, "📢 Реклама включена.", settings_keyboard(query.from_user.id))
+    await query.answer("Реклама включена")
 
 
 @router.callback_query(F.data == "ad:status")
@@ -767,8 +778,19 @@ async def cb_ad_status(query: CallbackQuery):
 async def cb_loop_off(query: CallbackQuery):
     PENDING_LOOP_UPLOAD.discard(query.from_user.id)
     set_user_setting(query.from_user.id, "loop_overlay_enabled", False)
-    await show_section(query, "🌀 Залипалка отключена. Обе нарезки будут без неё.", settings_keyboard(query.from_user.id))
+    await show_section(query, "🌀 Залипалка выключена. Видео сохранено — повторно загружать не нужно.", settings_keyboard(query.from_user.id))
     await query.answer("Выключено")
+
+
+@router.callback_query(F.data == "loop:on")
+async def cb_loop_on(query: CallbackQuery):
+    settings = user_settings(query.from_user.id)
+    if not settings.get("loop_video_file_id"):
+        await query.answer("Сначала загрузи залипалку.", show_alert=True)
+        return
+    set_user_setting(query.from_user.id, "loop_overlay_enabled", True)
+    await show_section(query, "🌀 Залипалка включена для первого клипа.", settings_keyboard(query.from_user.id))
+    await query.answer("Залипалка включена")
 
 
 @router.callback_query(F.data == "loop:status")
@@ -797,8 +819,7 @@ async def cb_subscription_continue(query: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data == "home")
 async def cb_home(query: CallbackQuery):
-    await show_section(query, "🏠 <b>WERTHYCAP · ГЛАВНОЕ МЕНЮ</b>\n\nВыбери раздел или просто отправь ссылку на видео:", main_keyboard())
-    await query.answer()
+    await show_section(query, "🏠 <b>WERTHYCAP · ГЛАВНОЕ МЕНЮ</b>\n\nВыбери раздел или просто отправь ссылку на видео:", main_keyboard())    await query.answer()
 
 
 class WinterProgress:
@@ -1104,7 +1125,7 @@ async def process_video(message: Message, url: str, bot: Bot):
             )
 
             ad_video_path: Path | None = None
-            ad_file_id = settings.get("ad_video_file_id")
+            ad_file_id = settings.get("ad_video_file_id") if settings.get("ad_video_enabled") else None
             if ad_file_id:
                 try:
                     ad_file = await bot.get_file(ad_file_id)
@@ -1197,7 +1218,6 @@ async def process_video(message: Message, url: str, bot: Bot):
                 '<a href="https://t.me/WerthyCapVideos">📢 Подписывайся на WerthyCapVideos</a>'
             )
             await send_winter_sticker(bot, message.chat.id, "happy")
-
     except DownloadError as exc:
         log.warning("Скачивание не удалось для user_id=%s: %s", user_id, exc)
         await database.refund_request(user_id, credit)
@@ -1261,6 +1281,7 @@ async def on_loop_video(message: Message, bot: Bot):
             return
         PENDING_AD_UPLOAD.discard(user_id)
         set_user_setting(user_id, "ad_video_file_id", media.file_id)
+        set_user_setting(user_id, "ad_video_enabled", True)
         log.info("Рекламное видео сохранено для user_id=%s; size=%s", user_id, media.file_size)
         await message.answer("📢 <b>РЕКЛАМНОЕ ВИДЕО СОХРАНЕНО</b>\\n\\nОно будет вставляться целиком в середину каждого клипа. Во время рекламы исходный звук и залипалка отключаются.", reply_markup=settings_keyboard(user_id))
         return
