@@ -448,21 +448,26 @@ async def download_video_section(url: str, workdir: Path, start: float, end: flo
                             progress(min(done / total, 0.99), "download")
                         elif data.get("fragment_count"):
                             progress(min(data.get("fragment_index", 0) / data["fragment_count"], 0.99), "download")
+                # Один готовый видеопоток вместо отдельной загрузки видео+аудио:
+                # на Render Free (512 MiB) объединение потоков часто убивает процесс по OOM.
+                # Берём максимум 720p и не запускаем принудительное перекодирование на границах.
+                progress(0.0, "download")
+                log.info("Начинаю загрузку фрагмента %d (%.1f–%.1f сек.).", index, start, end)
                 opts = {
-                    "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-                    "format_sort": ["res:1080", "vcodec:h264", "acodec:aac"],
+                    "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+                    "format_sort": ["res:720", "vcodec:h264", "acodec:aac"],
                     "download_ranges": download_range_func(None, [(max(0.0, start), max(start + 0.25, end))]),
-                    "force_keyframes_at_cuts": True,
-                    "merge_output_format": "mp4",
                     "outtmpl": str(workdir / f"section_{index:02d}.%(ext)s"),
                     "noplaylist": True,
                     "quiet": True,
                     "no_warnings": True,
                     "cachedir": False,
-                    "retries": 1,
-                    "fragment_retries": 1,
+                    "retries": 0,
+                    "fragment_retries": 0,
+                    "extractor_retries": 1,
                     "concurrent_fragment_downloads": 1,
-                    "socket_timeout": 20,
+                    "socket_timeout": 15,
+                    "buffersize": 64 * 1024,
                     "progress_hooks": [hook],
                 }
                 ffmpeg_loc = _ffmpeg_location()
