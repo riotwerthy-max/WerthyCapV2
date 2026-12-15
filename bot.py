@@ -75,7 +75,7 @@ def parse_proxy_list(raw: str) -> list[str]:
 
 PROXIES = parse_proxy_list(os.getenv("PROXY", ""))
 TRY_DIRECT = os.getenv("TRY_DIRECT", "0") == "1"
-CLIPS_COUNT = max(1, min(10, int(os.getenv("CLIPS_COUNT", "5"))))
+CLIPS_COUNT = max(1, min(2, int(os.getenv("CLIPS_COUNT", "2"))))
 CLIP_SECONDS = max(5, int(os.getenv("CLIP_SECONDS", "45")))
 MAX_VIDEO_MINUTES = max(1, int(os.getenv("MAX_VIDEO_MINUTES", "180")))
 MAX_PARALLEL_JOBS = max(1, int(os.getenv("MAX_PARALLEL_JOBS", "1")))
@@ -846,100 +846,65 @@ async def process_video(message: Message, url: str, bot: Bot):
                 if duration <= 0:
                     raise RuntimeError("Источник не сообщил длительность видео.")
             except DownloadError as metadata_error:
-                # Некоторые сайты/экстракторы не отдают метаданные отдельно. Сохраняем совместимость.
-                log.warning("Metadata-only режим недоступен; использую полный резервный источник: %s",
-                            str(metadata_error)[:300])
-                progress.set("download", "Источник не поддержал быстрый режим. Использую совместимое скачивание.", 0.0)
-                info, full_source = await clipper.download_video(
-                    url, job_dir, proxies=proxies, cookies=cookies,
-                    max_duration=MAX_VIDEO_MINUTES * 60,
-                    cobalt_url=COBALT_API_URL, cobalt_key=COBALT_API_KEY,
-                    progress=progress.download_callback,
-                )
-                duration = float(info.get("duration") or 0) or await clipper.probe_duration(full_source)
-                if duration <= 0:
-                    raise RuntimeError("Не удалось определить длительность скачанного видео.")
+                # Не скачиваем исходник целиком: если сайт не отдаёт метаданные,
+                # просим другую ссылку вместо долгой полной загрузки.
+                raise metadata_error
             timings["metadata"] = time.perf_counter() - stage_started
 
             user = await database.get_user(user_id)
             premium_active = bool(user["unlimited"] or is_admin(user_id))
-            requested_clips = 10 if premium_active else CLIPS_COUNT
+            requested_clips = CLIPS_COUNT
             clip_length = settings["length"]
 
             # First pass: use the platform's replay heatmap without downloading media.
             moments = clipper.moments_from_heatmap(
                 info.get("heatmap") or [], duration, clip_length, requested_clips, []
             )
-            analysis_audio = full_source
             if len(moments) < requested_clips:
-                if analysis_audio is None:
-                    progress.set("download", "Загружаю только аудиодорожку для поиска моментов.", 0.0)
-                    stage_started = time.perf_counter()
-                    analysis_audio = await clipper.download_audio_for_analysis(
-                        url, job_dir, proxies=proxies, cookies=cookies,
-                        progress=progress.download_callback,
-                    )
-                    timings["audio_download"] = time.perf_counter() - stage_started
-                progress.set("analyze", "Анализирую звук и выбираю лучшие моменты.", 0.0)
-                def analysis_progress(value: float, stage: str):
-                    progress.set(stage, "Анализирую аудио и отбираю непересекающиеся фрагменты.", value)
-                moments = await clipper.find_moments(
-                    info, analysis_audio, duration, clip_length, requested_clips,
-                    progress=analysis_progress,
+                # Быстрый резерв без скачивания всей аудиодорожки.
+                # Если у видео нет heatmap, добираем два непересекающихся окна.
+                progress.set("analyze", "Подбираю ещё один фрагмент без загрузки исходника.", 0.0)
+                moments += clipper.moments_even(
+                    duration, clip_length, requested_clips, moments
                 )
             if not moments:
                 raise RuntimeError("Не удалось найти подходящие фрагменты.")
 
             title = safe_name(info.get("title") or "video")
             section_files: list[Path] = []
-            use_segments = full_source is None
-            if use_segments:
-                stage_started = time.perf_counter()
-                progress.set("download", "Пробую получить только выбранные фрагменты видео.", 0.0)
-                try:
-                    for index, moment in enumerate(moments, start=1):
-                        part = await clipper.download_video_section(
-                            url, job_dir, moment.start, moment.end, index,
-                            proxies=proxies, cookies=cookies,
-                            progress=progress.download_callback,
-                        )
-                        section_files.append(part)
-                        progress.set("download", f"Получен фрагмент {index}/{len(moments)}.", index / len(moments))
-                    timings["section_download"] = time.perf_counter() - stage_started
-                except Exception as section_error:
-                    use_segments = False
-                    log.warning("Источник не позволил скачать выбранные диапазоны; резервное полное скачивание: %s",
-                                str(section_error)[:350])
-                    for part in section_files:
-                        part.unlink(missing_ok=True)
-                    section_files.clear()
+            stage_started = time.perf_counter()
+            progress.set("download", "Скачиваю только два выбранных фрагмента.", 0.0)
 
-            if not use_segments and full_source is None:
-                progress.set("download", "Включаю совместимый режим и скачиваю исходное видео целиком.", 0.0)
-                stage_started = time.perf_counter()
-                _, full_source = await clipper.download_video(
-                    url, job_dir, proxies=proxies, cookies=cookies,
-                    max_duration=MAX_VIDEO_MINUTES * 60,
-                    cobalt_url=COBALT_API_URL, cobalt_key=COBALT_API_KEY,
+            async def fetch_section(index: int, moment):
+                return await clipper.download_video_section(
+                    url, job_dir, moment.start, moment.end, index,
+                    proxies=proxies, cookies=cookies,
                     progress=progress.download_callback,
                 )
-                timings["full_download_fallback"] = time.perf_counter() - stage_started
+
+            # Два коротких диапазона скачиваются параллельно.
+            try:
+                section_files = list(await asyncio.gather(*[
+                    fetch_section(index, moment)
+                    for index, moment in enumerate(moments, start=1)
+                ]))
+            except Exception as section_error:
+                log.warning("Не удалось получить выбранные диапазоны: %s", str(section_error)[:350])
+                raise DownloadError(
+                    "Источник не поддержал скачивание выбранных фрагментов. "
+                    "Полное видео не скачивалось — попробуй другую ссылку."
+                ) from section_error
+            timings["section_download"] = time.perf_counter() - stage_started
 
             # Render/upload one by one to keep RAM and disk usage predictable.
             for index, moment in enumerate(moments, start=1):
                 progress.set("render", f"✂️ Создаю клип {index} из {len(moments)}.", (index - 1) / len(moments))
                 output = job_dir / f"{title}_{index}.mp4"
-                if use_segments:
-                    clip_source = section_files[index - 1]
-                    section_duration = await clipper.probe_duration(clip_source)
-                    if section_duration <= 0:
-                        raise RuntimeError(f"Не удалось определить длительность фрагмента {index}.")
-                    local_moment = clipper.Moment(0.0, section_duration, moment.score, moment.source)
-                else:
-                    clip_source = full_source
-                    local_moment = moment
-                if clip_source is None:
-                    raise RuntimeError("Не найден источник для монтажа клипа.")
+                clip_source = section_files[index - 1]
+                section_duration = await clipper.probe_duration(clip_source)
+                if section_duration <= 0:
+                    raise RuntimeError(f"Не удалось определить длительность фрагмента {index}.")
+                local_moment = clipper.Moment(0.0, section_duration, moment.score, moment.source)
 
                 render_started = time.perf_counter()
                 await clipper.render_clip(
@@ -967,7 +932,7 @@ async def process_video(message: Message, url: str, bot: Bot):
                 progress.set("render", f"✅ Отправлено {index} из {len(moments)} клипов.", index / len(moments))
 
             log.info("WERTHYCAP_TIMINGS user_id=%s duration=%.1fs mode=%s timings=%s",
-                     user_id, duration, "segments" if use_segments else "full_fallback",
+                     user_id, duration, "selected_ranges",
                      json.dumps(timings, ensure_ascii=False))
             await progress.stop(
                 f"🎉 <b>Готово! Все {len(moments)} клипов отправлены!</b>\n\n"
