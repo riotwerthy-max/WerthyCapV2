@@ -125,6 +125,7 @@ SUBSCRIPTION_URL = "https://t.me/WerthyCapVideos"
 VIDEO_TTL_SECONDS = 10 * 60
 PENDING_LINKS: dict[int, str] = {}
 PENDING_LOOP_UPLOAD: set[int] = set()
+PENDING_LOOP_UPLOAD: set[int] = set()
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
@@ -172,6 +173,10 @@ def user_settings(user_id: int) -> dict:
         "format": value.get("format", DEFAULT_FORMAT) if value.get("format") in ("blur", "crop") else DEFAULT_FORMAT,
         "length": int(value.get("length", CLIP_SECONDS)) if str(value.get("length", CLIP_SECONDS)).isdigit() else CLIP_SECONDS,
         "ad_video_file_id": value.get("ad_video_file_id"),
+        "loop_video_file_id": value.get("loop_video_file_id"),
+        "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
+        "loop_video_file_id": value.get("loop_video_file_id"),
+        "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
         "loop_video_file_id": value.get("loop_video_file_id"),
         "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
     }
@@ -686,10 +691,39 @@ async def cb_length(query: CallbackQuery):
     except ValueError:
         await query.answer()
         return
-    if value in (15, 30, 45, 60):
+    user = await database.get_user(query.from_user.id)
+    tier = 3 if (user["unlimited"] or is_admin(query.from_user.id)) else int(user["premium_tier"])
+    max_length = {0: 30, 1: 30, 2: 45, 3: 60}.get(tier, 30)
+    if value in (15, 30, 45, 60) and value <= max_length:
         set_user_setting(query.from_user.id, "length", value)
+        await query.answer("Сохранено")
+    else:
+        await query.answer(f"Твой тариф поддерживает клипы до {max_length} секунд. Повысить тариф можно в Premium.", show_alert=True)
     await query.message.edit_reply_markup(reply_markup=settings_keyboard(query.from_user.id))
-    await query.answer("Сохранено")
+
+
+@router.callback_query(F.data == "loop:upload")
+async def cb_loop_upload(query: CallbackQuery):
+    PENDING_LOOP_UPLOAD.add(query.from_user.id)
+    await query.message.answer(
+        "Отправь видео для залипалки. Оно будет без звука занимать нижнюю половину первого клипа и автоматически повторяться до конца клипа."
+    )
+    await query.answer("Жду видео")
+
+
+@router.callback_query(F.data == "loop:off")
+async def cb_loop_off(query: CallbackQuery):
+    PENDING_LOOP_UPLOAD.discard(query.from_user.id)
+    set_user_setting(query.from_user.id, "loop_overlay_enabled", False)
+    await query.message.answer("Залипалка отключена. Обе нарезки будут без неё.")
+    await query.answer("Выключено")
+
+
+@router.callback_query(F.data == "loop:status")
+async def cb_loop_status(query: CallbackQuery):
+    settings = user_settings(query.from_user.id)
+    state = "включена для первого клипа" if settings["loop_overlay_enabled"] and settings["loop_video_file_id"] else "выключена"
+    await query.answer(f"Залипалка {state}.", show_alert=True)
 
 
 @router.callback_query(F.data == "subscription_continue")
@@ -935,9 +969,10 @@ async def process_video(message: Message, url: str, bot: Bot):
             timings["metadata"] = time.perf_counter() - stage_started
 
             user = await database.get_user(user_id)
-            premium_active = bool(user["unlimited"] or is_admin(user_id))
+            premium_tier = 3 if (user["unlimited"] or is_admin(user_id)) else int(user["premium_tier"])
+            max_length = {0: 30, 1: 30, 2: 45, 3: 60}.get(premium_tier, 30)
             requested_clips = CLIPS_COUNT
-            clip_length = settings["length"]
+            clip_length = min(settings["length"], max_length)
 
             # First pass: use the platform's replay heatmap without downloading media.
             moments = clipper.moments_from_heatmap(
@@ -977,6 +1012,21 @@ async def process_video(message: Message, url: str, bot: Bot):
                 ) from section_error
             timings["section_download"] = time.perf_counter() - stage_started
 
+            loop_overlay_path: Path | None = None
+            if settings.get("loop_overlay_enabled") and settings.get("loop_video_file_id"):
+                try:
+                    telegram_file = await bot.get_file(settings["loop_video_file_id"])
+                    if telegram_file.file_path:
+                        loop_overlay_path = job_dir / "loop_overlay.mp4"
+                        await bot.download_file(telegram_file.file_path, destination=loop_overlay_path)
+                        if not loop_overlay_path.is_file() or loop_overlay_path.stat().st_size == 0:
+                            loop_overlay_path = None
+                    else:
+                        loop_overlay_path = None
+                except Exception as overlay_error:
+                    log.warning("Не удалось получить видео-залипалку: %s", str(overlay_error)[:250])
+                    loop_overlay_path = None
+
             # Render/upload one by one to keep RAM and disk usage predictable.
             for index, moment in enumerate(moments, start=1):
                 progress.set("render", f"✂️ Создаю клип {index} из {len(moments)}.", (index - 1) / len(moments))
@@ -989,7 +1039,8 @@ async def process_video(message: Message, url: str, bot: Bot):
 
                 render_started = time.perf_counter()
                 await clipper.render_clip(
-                    clip_source, output, local_moment, settings["format"], MAX_FILE_MB
+                    clip_source, output, local_moment, settings["format"], MAX_FILE_MB,
+                    overlay_path=loop_overlay_path if index == 1 else None,
                 )
                 timings[f"render_{index}"] = time.perf_counter() - render_started
 
@@ -1067,6 +1118,26 @@ async def on_link(message: Message, bot: Bot):
         reply_markup=subscription_keyboard(),
     )
     return
+
+
+@router.message(F.video)
+async def on_loop_video(message: Message):
+    if not message.from_user or not allowed(message.from_user.id):
+        return
+    user_id = message.from_user.id
+    if user_id not in PENDING_LOOP_UPLOAD:
+        await message.answer("Чтобы установить это видео как залипалку, сначала нажми «Загрузить залипалку» в настройках.")
+        return
+    video = message.video
+    if not video:
+        return
+    if video.file_size and video.file_size > 20 * 1024 * 1024:
+        await message.answer("Видео слишком большое. Отправь файл размером до 20 МБ.")
+        return
+    set_user_setting(user_id, "loop_video_file_id", video.file_id)
+    set_user_setting(user_id, "loop_overlay_enabled", True)
+    PENDING_LOOP_UPLOAD.discard(user_id)
+    await message.answer("Залипалка сохранена и включена. Она появится без звука в нижней половине первого клипа; второй клип останется обычным.")
 
 
 @router.message(F.sticker)
