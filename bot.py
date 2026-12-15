@@ -820,7 +820,8 @@ async def cb_subscription_continue(query: CallbackQuery, bot: Bot):
 
 @router.callback_query(F.data == "home")
 async def cb_home(query: CallbackQuery):
-    await show_section(query, "🏠 <b>WERTHYCAP · ГЛАВНОЕ МЕНЮ</b>\n\nВыбери раздел или просто отправь ссылку на видео:", main_keyboard())    await query.answer()
+    await show_section(query, "🏠 <b>WERTHYCAP · ГЛАВНОЕ МЕНЮ</b>\n\nВыбери раздел или просто отправь ссылку на видео:", main_keyboard())
+    await query.answer()
 
 
 class WinterProgress:
