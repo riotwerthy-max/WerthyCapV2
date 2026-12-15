@@ -125,6 +125,7 @@ SUBSCRIPTION_URL = "https://t.me/WerthyCapVideos"
 VIDEO_TTL_SECONDS = 10 * 60
 PENDING_LINKS: dict[int, str] = {}
 PENDING_LOOP_UPLOAD: set[int] = set()
+PENDING_AD_UPLOAD: set[int] = set()
 PENDING_LOOP_MESSAGES: dict[int, tuple[int, int]] = {}
 
 
@@ -238,6 +239,9 @@ def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Загрузить залипалку", callback_data="loop:upload"),
          InlineKeyboardButton(text="Без залипалки", callback_data="loop:off")],
         [InlineKeyboardButton(text=("Залипалка включена" if s["loop_overlay_enabled"] and s["loop_video_file_id"] else "Залипалка выключена"), callback_data="loop:status")],
+        [InlineKeyboardButton(text="Загрузить рекламу · 5 сек", callback_data="ad:upload"),
+         InlineKeyboardButton(text="Отключить рекламу", callback_data="ad:off")],
+        [InlineKeyboardButton(text=("Реклама загружена" if s["ad_video_file_id"] else "Реклама не загружена"), callback_data="ad:status")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
     ])
 
@@ -735,6 +739,30 @@ async def cb_loop_upload(query: CallbackQuery):
     await query.answer("Жду видео")
 
 
+@router.callback_query(F.data == "ad:upload")
+async def cb_ad_upload(query: CallbackQuery):
+    PENDING_AD_UPLOAD.add(query.from_user.id)
+    PENDING_LOOP_UPLOAD.discard(query.from_user.id)
+    await show_section(query, "📢 <b>ЗАГРУЗКА РЕКЛАМЫ</b>\\n\\nОтправь рекламное видео длиной 5 секунд. Оно будет вставлено целиком в середину каждого клипа на весь экран. На время рекламы исходный звук и залипалка отключаются; звук самого рекламного видео сохраняется, если он есть.\\n\\nОграничение: до 20 МБ.", section_keyboard("settings", "⬅️ Назад к настройкам"))
+    await query.answer("Жду рекламное видео")
+
+
+@router.callback_query(F.data == "ad:off")
+async def cb_ad_off(query: CallbackQuery):
+    PENDING_AD_UPLOAD.discard(query.from_user.id)
+    set_user_setting(query.from_user.id, "ad_video_file_id", None)
+    await show_section(query, "📢 Рекламный баннер отключён.", settings_keyboard(query.from_user.id))
+    await query.answer("Реклама отключена")
+
+
+@router.callback_query(F.data == "ad:status")
+async def cb_ad_status(query: CallbackQuery):
+    settings = user_settings(query.from_user.id)
+    state = "загружена и будет вставляться в середину обоих клипов" if settings["ad_video_file_id"] else "не загружена"
+    await show_section(query, f"📢 <b>РЕКЛАМНЫЙ БАННЕР</b>\\n\\nСейчас реклама {state}.\\nВо время вставки исходный звук и залипалка отключаются.", settings_keyboard(query.from_user.id))
+    await query.answer()
+
+
 @router.callback_query(F.data == "loop:off")
 async def cb_loop_off(query: CallbackQuery):
     PENDING_LOOP_UPLOAD.discard(query.from_user.id)
@@ -1063,6 +1091,25 @@ async def process_video(message: Message, url: str, bot: Bot):
                 ) from section_error
             timings["section_download"] = time.perf_counter() - stage_started
 
+            ad_video_path: Path | None = None
+            ad_file_id = settings.get("ad_video_file_id")
+            if ad_file_id:
+                try:
+                    ad_file = await bot.get_file(ad_file_id)
+                    if not ad_file.file_path:
+                        raise RuntimeError("Telegram не вернул путь к рекламному видео.")
+                    ad_video_path = job_dir / "ad_video_source"
+                    await bot.download_file(ad_file.file_path, destination=ad_video_path)
+                    if not ad_video_path.is_file() or ad_video_path.stat().st_size == 0:
+                        raise RuntimeError("Telegram вернул пустой рекламный файл.")
+                    ad_duration = await clipper.probe_duration(ad_video_path)
+                    if not 4.5 <= ad_duration <= 5.5:
+                        raise RuntimeError(f"Рекламное видео должно длиться 5 секунд (сейчас {ad_duration:.2f} сек.). Загрузи подходящее видео в настройках.")
+                    log.info("Рекламное видео загружено: user_id=%s size=%.2fMB duration=%.2fs", user_id, ad_video_path.stat().st_size / 1024 / 1024, ad_duration)
+                except Exception as ad_error:
+                    log.exception("Не удалось подготовить рекламное видео user_id=%s", user_id)
+                    raise RuntimeError("Не удалось подготовить рекламный баннер. Проверь файл и загрузи его заново в настройках.") from ad_error
+
             loop_overlay_path: Path | None = None
             overlay_enabled = bool(settings.get("loop_overlay_enabled"))
             overlay_file_id = settings.get("loop_video_file_id")
@@ -1105,6 +1152,7 @@ async def process_video(message: Message, url: str, bot: Bot):
                 await clipper.render_clip(
                     clip_source, output, local_moment, settings["format"], MAX_FILE_MB,
                     overlay_path=loop_overlay_path if index == 1 else None,
+                    ad_path=ad_video_path,
                 )
                 timings[f"render_{index}"] = time.perf_counter() - render_started
 
@@ -1189,8 +1237,24 @@ async def on_loop_video(message: Message, bot: Bot):
     if not message.from_user or not allowed(message.from_user.id):
         return
     user_id = message.from_user.id
+    if user_id in PENDING_AD_UPLOAD:
+        media = message.video or message.document
+        if not media:
+            return
+        if message.document and not (message.document.mime_type or "").startswith("video/"):
+            await message.answer("Это не видео. Отправь рекламный ролик обычным способом или как файл.")
+            return
+        if media.file_size and media.file_size > 20 * 1024 * 1024:
+            await message.answer("Рекламное видео слишком большое. Максимум 20 МБ.")
+            return
+        PENDING_AD_UPLOAD.discard(user_id)
+        set_user_setting(user_id, "ad_video_file_id", media.file_id)
+        log.info("Рекламное видео сохранено для user_id=%s; size=%s", user_id, media.file_size)
+        await message.answer("📢 <b>РЕКЛАМНОЕ ВИДЕО СОХРАНЕНО</b>\\n\\nОно будет вставляться целиком в середину каждого клипа. Во время рекламы исходный звук и залипалка отключаются.", reply_markup=settings_keyboard(user_id))
+        return
+
     if user_id not in PENDING_LOOP_UPLOAD:
-        await message.answer("Чтобы установить это видео как залипалку, сначала нажми «Загрузить залипалку» в настройках.")
+        await message.answer("Чтобы установить видео, сначала нажми «Загрузить залипалку» или «Загрузить рекламу» в настройках.")
         return
 
     # Telegram may send an uploaded video as either Video or Document.
