@@ -156,6 +156,13 @@ async def consume_request(user_id: int) -> str | None:
                 )
                 await db.commit()
                 return "tier"
+            if bonuses > 0:
+                await db.execute(
+                    "UPDATE users SET bonus_requests = bonus_requests - 1 WHERE user_id = ?",
+                    (user_id,),
+                )
+                await db.commit()
+                return "bonus"
             await db.commit()
             return None
 
