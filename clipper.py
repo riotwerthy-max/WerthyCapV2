@@ -839,11 +839,13 @@ async def render_clip(
     if overlay_path and overlay_path.is_file():
         # Второй видеопоток зациклен; его аудио намеренно не маппится в итоговый файл.
         inputs += ["-stream_loop", "-1", "-i", str(overlay_path)]
+        overlay_w, overlay_h = w, h // 2
         graph = (
             graph.replace("[v]", "[mainv]") +
-            ";[1:v]scale=720:640:force_original_aspect_ratio=increase,"
-            "crop=720:640,setsar=1[loopv];"
-            "[mainv][loopv]overlay=0:H-h:shortest=1:eof_action=repeat,format=yuv420p[v]"
+            f";[1:v]scale={overlay_w}:{overlay_h}:force_original_aspect_ratio=increase,"
+            f"crop={overlay_w}:{overlay_h},setsar=1[loopv];"
+            "[mainv][loopv]overlay=x=0:y=H-h:shortest=0:eof_action=repeat:repeatlast=1,"
+            "format=yuv420p[v]"
         )
 
     # Субтитры включаются только при наличии GROQ_API_KEY; без ключа монтаж работает как обычно.
