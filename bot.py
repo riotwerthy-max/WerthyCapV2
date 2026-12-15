@@ -543,12 +543,18 @@ async def cb_premium(query: CallbackQuery):
 
 @router.callback_query(F.data == "buy")
 async def cb_buy(query: CallbackQuery):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
     await query.message.answer("Выбери тариф WerthyCap Premium:", reply_markup=premium_keyboard())
     await query.answer()
 
 
 @router.callback_query(F.data.startswith("buy_tier:"))
 async def cb_buy_tier(query: CallbackQuery, bot: Bot):
+    if not allowed(query.from_user.id):
+        await query.answer()
+        return
     try:
         amount = int(query.data.split(":", 1)[1])
     except ValueError:
@@ -650,15 +656,6 @@ async def cb_balance(query: CallbackQuery):
         await query.answer()
         return
     await query.message.answer(await balance_text(query.from_user.id), reply_markup=main_keyboard())
-    await query.answer()
-
-
-@router.callback_query(F.data == "buy")
-async def cb_buy(query: CallbackQuery, bot: Bot):
-    if not allowed(query.from_user.id):
-        await query.answer()
-        return
-    await send_invoice(bot, query.message.chat.id, query.from_user.id)
     await query.answer()
 
 
