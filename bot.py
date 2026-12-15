@@ -1091,6 +1091,18 @@ async def process_video(message: Message, url: str, bot: Bot):
                 ) from section_error
             timings["section_download"] = time.perf_counter() - stage_started
 
+            # Перечитываем настройки прямо перед рендером: пользователь мог загрузить
+            # рекламу/залипалку уже после запуска обработки и скачивания фрагментов.
+            settings = user_settings(user_id)
+            log.info(
+                "Настройки монтажа перед рендером: user_id=%s ad=%s loop_enabled=%s loop_file=%s clips=%s",
+                user_id,
+                bool(settings.get("ad_video_file_id")),
+                bool(settings.get("loop_overlay_enabled")),
+                bool(settings.get("loop_video_file_id")),
+                len(moments),
+            )
+
             ad_video_path: Path | None = None
             ad_file_id = settings.get("ad_video_file_id")
             if ad_file_id:
