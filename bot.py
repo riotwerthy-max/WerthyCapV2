@@ -1102,8 +1102,21 @@ async def main():
         if WEBHOOK_URL:
             await run_webhook(bot, dp)
         else:
-            log.warning("WEBHOOK_URL не задан — запускаю polling.")
-            await dp.start_polling(bot)
+            # Render Web Service должен слушать PORT даже при Telegram polling.
+            # HTTP используется только для health-check; Telegram продолжает работать через polling.
+            app = web.Application()
+            app.router.add_get("/", health_handler)
+            app.router.add_get("/health", health_handler)
+            runner = web.AppRunner(app, access_log=log)
+            await runner.setup()
+            port = int(os.getenv("PORT", "10000"))
+            site = web.TCPSite(runner, "0.0.0.0", port)
+            await site.start()
+            log.info("Health server запущен на порту %s; Telegram polling включён.", port)
+            try:
+                await dp.start_polling(bot)
+            finally:
+                await runner.cleanup()
     finally:
         await bot.session.close()
 
