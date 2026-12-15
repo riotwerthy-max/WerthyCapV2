@@ -995,7 +995,12 @@ class WinterProgress:
 
 async def process_video(message: Message, url: str, bot: Bot):
     user_id = message.from_user.id
-    credit = await database.consume_request(user_id)
+    # Владелец всегда имеет безлимит, даже если SQLite сбросилась после сна/перезапуска.
+    if is_admin(user_id):
+        await database.set_unlimited(user_id, True)
+        credit = "unlimited"
+    else:
+        credit = await database.consume_request(user_id)
     if not credit:
         user = await database.get_user(user_id)
         if user["premium_tier"] == 1:
