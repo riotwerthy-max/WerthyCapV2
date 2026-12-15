@@ -80,8 +80,13 @@ CLIP_SECONDS = max(5, int(os.getenv("CLIP_SECONDS", "45")))
 MAX_VIDEO_MINUTES = max(1, int(os.getenv("MAX_VIDEO_MINUTES", "180")))
 MAX_PARALLEL_JOBS = max(1, int(os.getenv("MAX_PARALLEL_JOBS", "1")))
 MAX_FILE_MB = 48.0
-PRICE_STARS = 100
+PRICE_STARS = 100  # legacy invoice payload kept for payments already in flight
 PAYLOAD_UNLIMITED = "werthy_unlimited_100"
+PREMIUM_TIERS = {
+    50: {"tier": 1, "name": "START", "daily": "3 обработки в день", "length": 30},
+    100: {"tier": 2, "name": "PRO", "daily": "10 обработок в день", "length": 45},
+    200: {"tier": 3, "name": "MAX", "daily": "безлимит", "length": 60},
+}
 DEFAULT_FORMAT = os.getenv("CLIP_FORMAT", "blur")
 if DEFAULT_FORMAT not in ("blur", "crop"):
     DEFAULT_FORMAT = "blur"
@@ -119,6 +124,7 @@ SUBSCRIPTION_CHAT = "@WerthyCapVideos"
 SUBSCRIPTION_URL = "https://t.me/WerthyCapVideos"
 VIDEO_TTL_SECONDS = 10 * 60
 PENDING_LINKS: dict[int, str] = {}
+PENDING_LOOP_UPLOAD: set[int] = set()
 
 
 def subscription_keyboard() -> InlineKeyboardMarkup:
@@ -166,6 +172,8 @@ def user_settings(user_id: int) -> dict:
         "format": value.get("format", DEFAULT_FORMAT) if value.get("format") in ("blur", "crop") else DEFAULT_FORMAT,
         "length": int(value.get("length", CLIP_SECONDS)) if str(value.get("length", CLIP_SECONDS)).isdigit() else CLIP_SECONDS,
         "ad_video_file_id": value.get("ad_video_file_id"),
+        "loop_video_file_id": value.get("loop_video_file_id"),
+        "loop_overlay_enabled": bool(value.get("loop_overlay_enabled", False)),
     }
 
 
@@ -214,6 +222,9 @@ def settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
          InlineKeyboardButton(text=f"30 сек{' ✓' if s['length'] == 30 else ''}", callback_data="length:30"),
          InlineKeyboardButton(text=f"45 сек{' ✓' if s['length'] == 45 else ''}", callback_data="length:45"),
          InlineKeyboardButton(text=f"60 сек{' ✓' if s['length'] == 60 else ''}", callback_data="length:60")],
+        [InlineKeyboardButton(text="Загрузить залипалку", callback_data="loop:upload"),
+         InlineKeyboardButton(text="Без залипалки", callback_data="loop:off")],
+        [InlineKeyboardButton(text=("Залипалка включена" if s["loop_overlay_enabled"] and s["loop_video_file_id"] else "Залипалка выключена"), callback_data="loop:status")],
         [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
     ])
 
@@ -230,16 +241,28 @@ async def balance_text(user_id: int) -> str:
     )
 
 
-async def send_invoice(bot: Bot, chat_id: int, user_id: int) -> None:
+def premium_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="START — 50 звёзд", callback_data="buy_tier:50")],
+        [InlineKeyboardButton(text="PRO — 100 звёзд", callback_data="buy_tier:100")],
+        [InlineKeyboardButton(text="MAX — 200 звёзд", callback_data="buy_tier:200")],
+        [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="home")],
+    ])
+
+
+async def send_invoice(bot: Bot, chat_id: int, user_id: int, amount: int) -> None:
+    tier = PREMIUM_TIERS.get(amount)
+    if not tier:
+        raise ValueError("Неизвестный тариф Premium")
     await database.register_user(user_id)
     await bot.send_invoice(
         chat_id=chat_id,
-        title="WorthyCap — вечный безлимит",
-        description="Разовая покупка. Неограниченное количество нарезок навсегда.",
-        payload=PAYLOAD_UNLIMITED,
+        title=f"WerthyCap Premium {tier['name']}",
+        description=f"{tier['daily']}; длина клипа до {tier['length']} секунд. Покупка навсегда.",
+        payload=f"werthy_tier_{amount}",
         provider_token="",
         currency="XTR",
-        prices=[LabeledPrice(label="Вечный безлимит", amount=PRICE_STARS)],
+        prices=[LabeledPrice(label=f"Premium {tier['name']}", amount=amount)],
     )
 
 
@@ -366,7 +389,7 @@ async def cmd_balance(message: Message):
 async def cmd_buy(message: Message, bot: Bot):
     if not allowed(message.from_user.id):
         return
-    await send_invoice(bot, message.chat.id, message.from_user.id)
+    await message.answer("Выбери тариф WerthyCap Premium:", reply_markup=premium_keyboard())
 
 
 @router.message(Command("ref"))
@@ -392,8 +415,14 @@ async def cmd_settings(message: Message):
 
 @router.pre_checkout_query()
 async def on_pre_checkout(query: PreCheckoutQuery):
-    if (query.invoice_payload != PAYLOAD_UNLIMITED or
-            query.currency != "XTR" or query.total_amount != PRICE_STARS):
+    legacy_ok = (query.invoice_payload == PAYLOAD_UNLIMITED and
+                 query.currency == "XTR" and query.total_amount == PRICE_STARS)
+    tier_ok = any(
+        query.invoice_payload == f"werthy_tier_{amount}" and
+        query.currency == "XTR" and query.total_amount == amount
+        for amount in PREMIUM_TIERS
+    )
+    if not (legacy_ok or tier_ok):
         await query.answer(ok=False, error_message="Платёж не прошёл проверку. Напиши в поддержку.")
         return
     await query.answer(ok=True)
@@ -404,21 +433,43 @@ async def on_successful_payment(message: Message):
     payment = message.successful_payment
     if not payment:
         return
-    if payment.invoice_payload != PAYLOAD_UNLIMITED or payment.currency != "XTR" or payment.total_amount != PRICE_STARS:
-        log.error("Получен платёж с неожиданными параметрами от user_id=%s", message.from_user.id)
-        await message.answer("Платёж получен, но его параметры требуют проверки. Напиши в поддержку.")
+    # Поддержка старого счёта на 100 звёзд для уже купивших вечный безлимит.
+    if payment.invoice_payload == PAYLOAD_UNLIMITED:
+        ok = await database.activate_unlimited(
+            user_id=message.from_user.id,
+            charge_id=payment.telegram_payment_charge_id,
+            amount=payment.total_amount,
+            currency=payment.currency,
+            payload=payment.invoice_payload,
+        )
+        await message.answer(
+            "Оплата подтверждена. Старый вечный безлимит сохранён." if ok else
+            "Этот платёж уже обработан. Тариф остаётся активным.",
+            reply_markup=main_keyboard(),
+        )
         return
-    ok = await database.activate_unlimited(
+
+    match = re.fullmatch(r"werthy_tier_(50|100|200)", payment.invoice_payload or "")
+    if not match:
+        await message.answer("Платёж получен, но тариф не распознан. Напиши в поддержку.")
+        return
+    amount = int(match.group(1))
+    tier = PREMIUM_TIERS[amount]["tier"]
+    ok = await database.activate_premium_tier(
         user_id=message.from_user.id,
         charge_id=payment.telegram_payment_charge_id,
         amount=payment.total_amount,
         currency=payment.currency,
         payload=payment.invoice_payload,
+        tier=tier,
     )
     if ok:
-        await message.answer("Оплата прошла! Вечный безлимит активирован.", reply_markup=main_keyboard())
+        await message.answer(
+            f"Оплата прошла! Тариф Premium {PREMIUM_TIERS[amount]['name']} активирован навсегда.",
+            reply_markup=main_keyboard(),
+        )
     else:
-        await message.answer("Этот платёж уже был обработан. Безлимит остаётся активным.", reply_markup=main_keyboard())
+        await message.answer("Этот платёж уже был обработан. Тариф остаётся активным.", reply_markup=main_keyboard())
 
 
 @router.callback_query(F.data == "guide")
@@ -462,10 +513,42 @@ async def cb_gifts(query: CallbackQuery):
 @router.callback_query(F.data == "premium")
 async def cb_premium(query: CallbackQuery):
     user = await database.get_user(query.from_user.id)
-    if user["unlimited"] or is_admin(query.from_user.id):
-        await query.message.answer("💎 <b>ТВОЙ PREMIUM</b>\n\nОтправь своё рекламное видео. Оно будет вставляться только в твои клипы. Другие пользователи его не увидят. Отправь новый ролик, чтобы заменить рекламу.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")]]))
-    else:
-        await query.message.answer("💎 <b>PREMIUM</b>\n\n• Вечный безлимит на клипы\n• До 10 клипов за одну обработку\n• Личная реклама целиком в середине только твоих клипов\n• Другие пользователи не увидят твою рекламу\n• Замена рекламного ролика в любой момент\n• Длина клипа до 60 секунд\n• Выбор оформления: размытый фон или кадрирование\n\nОдна покупка — без ежемесячной оплаты.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⭐ Купить за 100 звёзд", callback_data="buy")],[InlineKeyboardButton(text="🏠 В главное меню", callback_data="home")]]))
+    tier = user["premium_tier"]
+    current = "Сейчас активен: вечный безлимит." if tier >= 3 else (
+        f"Сейчас активен тариф {('START' if tier == 1 else 'PRO')}." if tier else "Сейчас активен бесплатный тариф."
+    )
+    await query.message.answer(
+        "WERTHYCAP PREMIUM\n\n"
+        f"{current}\n\n"
+        "START — 50 ⭐\n"
+        "• 3 обработки в день\n• 2 клипа до 30 секунд\n\n"
+        "PRO — 100 ⭐\n"
+        "• 10 обработок в день\n• 2 клипа до 45 секунд\n\n"
+        "MAX — 200 ⭐\n"
+        "• Безлимит обработок\n• 2 клипа до 60 секунд\n\n"
+        "Все покупки действуют навсегда. Тариф можно повысить в любой момент.",
+        reply_markup=premium_keyboard(),
+    )
+    await query.answer()
+
+
+@router.callback_query(F.data == "buy")
+async def cb_buy(query: CallbackQuery):
+    await query.message.answer("Выбери тариф WerthyCap Premium:", reply_markup=premium_keyboard())
+    await query.answer()
+
+
+@router.callback_query(F.data.startswith("buy_tier:"))
+async def cb_buy_tier(query: CallbackQuery, bot: Bot):
+    try:
+        amount = int(query.data.split(":", 1)[1])
+    except ValueError:
+        await query.answer("Неизвестный тариф.", show_alert=True)
+        return
+    if amount not in PREMIUM_TIERS:
+        await query.answer("Неизвестный тариф.", show_alert=True)
+        return
+    await send_invoice(bot, query.message.chat.id, query.from_user.id, amount)
     await query.answer()
 
 
