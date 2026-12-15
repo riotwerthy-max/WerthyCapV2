@@ -1011,7 +1011,21 @@ async def process_video(message: Message, url: str, bot: Bot):
             # Скачиваем фрагменты строго по одному: на бесплатном Render лимит RAM 512 МБ.
             try:
                 for index, moment in enumerate(moments, start=1):
-                    section_files.append(await fetch_section(index, moment))
+                    progress.set(
+                        "download",
+                        f"Загружаю фрагмент {index}/2 ({fmt_time(moment.start)}–{fmt_time(moment.end)}).",
+                        0.0,
+                    )
+                    log.info(
+                        "Загрузка фрагмента %d/2: %.1f–%.1f сек.",
+                        index, moment.start, moment.end,
+                    )
+                    section_path = await fetch_section(index, moment)
+                    section_files.append(section_path)
+                    log.info(
+                        "Фрагмент %d/2 готов: %.1f МБ.",
+                        index, section_path.stat().st_size / 1024 / 1024,
+                    )
             except Exception as section_error:
                 log.warning("Не удалось получить выбранные диапазоны: %s", str(section_error)[:350])
                 raise DownloadError(
