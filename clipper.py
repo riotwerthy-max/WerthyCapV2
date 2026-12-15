@@ -63,7 +63,7 @@ class DownloadError(Exception):
 
 # Сначала используем актуальные клиенты yt-dlp по умолчанию.
 # Дополнительные резервные клиенты — встроенный плеер и iOS Producer.
-PLAYER_CLIENT_SETS = [None, ["web_embedded"], ["ios_producer"]]
+PLAYER_CLIENT_SETS = [None, ["mweb"], ["tv"], ["web_embedded"], ["ios_producer"]]
 
 # Временный backoff для сетевых маршрутов, которые уже зависали на этом хосте.
 _PROXY_COOLDOWNS: dict[str, float] = {}
