@@ -862,11 +862,13 @@ async def render_clip(
     budget_kbps = int(min(9000, max(650, (max_mb * 0.90 * 8 * 1024) / dur - 160)))
     base = inputs + [
         "-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
-        "-profile:v", "high", "-r", "30", "-pix_fmt", "yuv420p",
+        # Максимально быстрый CPU-рендер для Render Free (1 CPU / 512 MiB).
+        # 25 fps и CRF 23 сохраняют нормальное качество Shorts при меньшем времени кодирования.
+        "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-threads", "2",
+        "-r", "25", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100",
         "-maxrate", f"{budget_kbps}k", "-bufsize", f"{budget_kbps * 2}k",
-        "-crf", "21", "-movflags", "+faststart",
+        "-crf", "23", "-movflags", "+faststart",
     ]
     try:
         await _run_ffmpeg(base + [str(out)])
