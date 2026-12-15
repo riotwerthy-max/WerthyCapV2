@@ -1133,7 +1133,13 @@ async def process_video(message: Message, url: str, bot: Bot):
             )
 
             ad_video_path: Path | None = None
-            ad_file_id = settings.get("ad_video_file_id") if settings.get("ad_video_enabled") else None
+            ad_enabled = bool(settings.get("ad_video_enabled"))
+            ad_file_id = settings.get("ad_video_file_id") if ad_enabled else None
+            if ad_enabled and not ad_file_id:
+                raise RuntimeError(
+                    "Реклама включена, но сохранённый файл не найден. "
+                    "Загрузи рекламное видео повторно в настройках — клипы без рекламы создаваться не будут."
+                )
             if ad_file_id:
                 try:
                     ad_file = await bot.get_file(ad_file_id)
