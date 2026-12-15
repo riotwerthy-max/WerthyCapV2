@@ -817,8 +817,11 @@ async def _transcribe_clip(src: Path, moment: Moment, work_dir: Path,
         audio_path.unlink(missing_ok=True)
 
 
-async def render_clip(src: Path, out: Path, m: Moment, mode: str, max_mb: float) -> Path:
-    """Чистый клип без нижней анимированной панели и без рекламной вставки посередине."""
+async def render_clip(
+    src: Path, out: Path, m: Moment, mode: str, max_mb: float,
+    overlay_path: Optional[Path] = None,
+) -> Path:
+    """Рендерит вертикальный клип; optional overlay loops silently across the lower half."""
     render_started = time.perf_counter()
     dur = max(0.1, m.duration)
     mode = mode if mode in FORMATS else "blur"
@@ -828,6 +831,15 @@ async def render_clip(src: Path, out: Path, m: Moment, mode: str, max_mb: float)
     inputs = ["-y", "-hide_banner", "-ss", f"{m.start:.3f}", "-t", f"{dur:.3f}",
               "-threads", "2", "-i", str(src)]
     graph = _filter(mode)
+    if overlay_path and overlay_path.is_file():
+        # Второй видеопоток зациклен; его аудио намеренно не маппится в итоговый файл.
+        inputs += ["-stream_loop", "-1", "-i", str(overlay_path)]
+        graph = (
+            graph.replace("[v]", "[mainv]") +
+            ";[1:v]scale=720:640:force_original_aspect_ratio=increase,"
+            "crop=720:640,setsar=1[loopv];"
+            "[mainv][loopv]overlay=0:H-h:shortest=1:eof_action=repeat,format=yuv420p[v]"
+        )
 
     # Субтитры включаются только при наличии GROQ_API_KEY; без ключа монтаж работает как обычно.
     subtitle_file: Optional[Path] = None
