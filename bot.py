@@ -917,9 +917,16 @@ async def process_video(message: Message, url: str, bot: Bot):
     user_id = message.from_user.id
     credit = await database.consume_request(user_id)
     if not credit:
+        user = await database.get_user(user_id)
+        if user["premium_tier"] == 1:
+            limit_text = "Сегодня закончились 3 обработки тарифа START."
+        elif user["premium_tier"] == 2:
+            limit_text = "Сегодня закончились 10 обработок тарифа PRO."
+        else:
+            limit_text = "Бесплатная обработка на сегодня уже использована."
         await message.answer(
-            "🥶 Бесплатный запрос на сегодня уже использован.\n"
-            "🦌 Пригласи друга через /ref или купи вечный безлимит через /buy.",
+            f"🥶 {limit_text}\n"
+            "Лимит обновится завтра. Бонусные запросы можно получить за приглашения.",
             reply_markup=main_keyboard(),
         )
         return
